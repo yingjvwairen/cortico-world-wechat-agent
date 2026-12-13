@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="微信助手">
+  <defs>
+    <linearGradient id="sky" x1="0" x2="1" y1="0" y2="1">
+      <stop stop-color="#137971"/><stop offset="1" stop-color="#123646"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="124" height="124" rx="34" fill="url(#sky)"/>
+  <path fill="#f0fffa" d="M65 23c26 0 46 15 46 38s-20 39-46 39c-6 0-13-1-18-3l-19 10 4-20C23 80 18 71 18 61c0-23 20-38 47-38Z"/>
+  <path fill="none" stroke="#116c67" stroke-linecap="round" stroke-width="7" d="M39 58v7m13-16v24m13-33v42m13-31v20m13-13v6"/>
+  <path fill="#84f4c8" d="m97 12 3.8 10.2L111 26l-10.2 3.8L97 40l-3.8-10.2L83 26l10.2-3.8Z"/>
+</svg>

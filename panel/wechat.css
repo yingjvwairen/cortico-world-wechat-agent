@@ -1,0 +1,102 @@
+.wca-world {
+  color: var(--ink, #242a32);
+  font: 14px/1.6 var(--sans, system-ui);
+  max-width: 760px;
+  margin: 0 auto;
+  --wa-accent: var(--accent, #5376e1);
+  --wa-border: var(--line, #d5dce3);
+  --wa-muted: var(--ink-soft, #606a78);
+}
+.wca-world [hidden], .wca-world .wca-feedback:empty { display: none; }
+.wca-world * { box-sizing: border-box; }
+.wca-world h3, .wca-world p { margin: 0; }
+.wca-heading, .wca-row, .wca-controls, .wca-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+.wca-heading {
+  padding: 20px;
+  background: var(--sheet-2, #f2f5f7);
+  border-radius: 14px;
+}
+.wca-status { min-width: 0; overflow-wrap: anywhere; }
+.wca-title { font-size: 17px; line-height: 1.5; font-weight: 650; }
+.wca-online .wca-title::before {
+  content: "";
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  margin-right: 9px;
+  vertical-align: 2px;
+  background: #27b78d;
+}
+.wca-detail, .wca-feedback { font-size: 13px; color: var(--wa-muted); }
+.wca-status .wca-detail { margin-top: 4px; }
+.wca-world .wca-note, .wca-meta, .wca-feedback { margin-top: 14px; }
+.wca-warning { color: var(--warn, #b46121); }
+.wca-qr { display: block; width: min(220px, 100%); margin: 24px auto; padding: 12px; background: #fff; border-radius: 12px; }
+.wca-world .wca-btn, .wca-search {
+  font: inherit;
+  color: inherit;
+  background: var(--sheet, #fff);
+  border: 1px solid var(--wa-border);
+  border-radius: 9px;
+  padding: 7px 15px;
+}
+.wca-world .wca-btn { cursor: pointer; font-weight: 550; }
+.wca-world .wca-btn:disabled { opacity: .55; cursor: default; }
+.wca-world .wca-btn:hover:enabled { border-color: var(--wa-accent); filter: brightness(1.05); }
+.wca-world .wca-primary { background: var(--wa-accent); border-color: transparent; color: var(--on-accent, #fff); }
+.wca-chats { display: grid; gap: 12px; margin-top: 24px; }
+.wca-search { width: 100%; min-width: 0; padding: 10px 12px; }
+.wca-list { max-height: min(42vh, 360px); overflow: auto; }
+.wca-chat, .wca-auto { display: flex; gap: 12px; align-items: center; cursor: pointer; }
+.wca-chat { padding: 12px 8px; border-bottom: 1px solid var(--wa-border); }
+.wca-chat:hover { background: var(--sheet-2, #f2f5f7); }
+.wca-world input[type=checkbox] { width: 17px; height: 17px; accent-color: var(--wa-accent); margin: 0; flex-shrink: 0; }
+.wca-names { display: grid; min-width: 0; flex: 1; overflow-wrap: anywhere; }
+.wca-names strong { font-weight: 550; }
+.wca-names small, .wca-kind { color: var(--wa-muted); font-size: 12px; }
+.wca-world .wca-empty { padding: 22px 0; text-align: center; }
+.wca-controls { margin-top: 6px; }
+.wca-auto { font-weight: 550; }
+.wca-world :focus-visible { outline: 2px solid var(--wa-accent); outline-offset: 2px; }
+.wca-calls, .wca-share { display: grid; gap: 16px; }
+.wca-share { border-top: 1px solid var(--wa-border); padding-top: 16px; }
+.wca-buttons { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.wca-buttons:empty, .wca-calls p:empty { display: none; }
+.wca-buttons .wca-search { flex: 1 1 165px; min-width: 0; }
+.wca-speech { display: grid; gap: 20px; }
+.wca-speech-card {
+  display: grid;
+  gap: 13px;
+  min-width: 0;
+  border: 1px solid var(--wa-border);
+  border-radius: 14px;
+  padding: 18px;
+}
+.wca-speech-card .wca-heading { background: none; padding: 0; }
+.wca-speech-card .wca-heading select { width: min(100%, 260px); }
+.wca-speech-card .wca-buttons p { min-width: 0; overflow-wrap: anywhere; }
+.wca-voice-fields { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(min(100%, max(220px, 40%)), 1fr)); }
+.wca-voice-fields label .wca-search { margin-top: 4px; }
+.wca-audio { width: min(100%, 360px); }
+.wca-world .wca-end { background: #bf414a; border-color: #bf414a; color: #fff; }
+.wca-preview { display: block; width: min(100%, 480px); margin: auto; border-radius: 10px; }
+.wca-permissions {
+  display: grid;
+  grid-template-columns: minmax(0,1fr) repeat(3, clamp(46px, 13vw, 78px));
+  align-items: center;
+  justify-items: center;
+  gap: 3px;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--wa-border);
+}
+.wca-permissions > :first-child { justify-self: start; }
+.wca-permissions small { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wca-permissions input { cursor: pointer; }
+.wca-approval { display: grid; gap: 8px; padding: 14px; border-radius: 12px; background: var(--sheet-2); overflow-wrap: anywhere; }

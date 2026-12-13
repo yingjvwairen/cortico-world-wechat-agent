@@ -1,0 +1,220 @@
+import { createServer, type ServerResponse } from 'node:http';
+import { createHash } from 'node:crypto';
+import type { AddressInfo } from 'node:net';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import type { TestContext } from 'node:test';
+import type { ToolCallContext, WorldHost, BlobRef } from 'cortico/core/types.ts';
+import { NativeClient, type Account, type Message, type WechatEvent } from '../src/native.ts';
+import type { WorldContext } from 'cortico/world.ts';
+import type { WechatAgentConfigSection } from '../src/config.ts';
+import { WechatAgentWorld } from '../src/world.ts';
+
+export async function until(test: () => boolean, timeout = 4000) {
+  const deadline = Date.now() + timeout;
+  while (!test()) {
+    if (Date.now() > deadline) throw new Error('等待测试条件超时');
+    await delay(10);
+  }
+}
+
+export async function fixture(t: TestContext, online = true) {
+  const dir = mkdtempSync(join(tmpdir(), 'wechat-world-'));
+  const account: Account = { id: 'test', ownUsername: 'owner', authenticated: online,
+    connection: online ? 'online' : 'disconnected' };
+  const threads = [
+    { accountId: 'test', id: 'alice', displayName: '青禾', kind: 'direct' },
+    { accountId: 'test', id: 'room@chatroom', displayName: '读书会', kind: 'group' },
+    { accountId: 'test', id: 'other', displayName: '青禾', kind: 'direct' },
+    { accountId: 'test', id: 'service', displayName: '服务通知', kind: 'system' },
+  ];
+  const messages = new Map<string, Message>();
+  const attachments = new Map<string, { kind: string; mime: string; data: Buffer; invalid?: boolean }>();
+  const uploads: Buffer[] = [];
+  const blobs = new Map<string, { bytes: Buffer; mime: string }>();
+  const sent: Array<{ key: string; body: Record<string, unknown> }> = [];
+  const receipts = new Map<string, object>();
+  const streams = new Set<ServerResponse>();
+  const events: WechatEvent[] = [];
+  const after: string[] = [];
+  const native = { loseResponse: false, mismatched: false, loginRequests: 0, lookups: 0,
+    expired: false, state: 'accepted', loginPhase: 'awaiting_approval', fresh: false };
+  const server = createServer(async (req, res) => {
+    function json(data: unknown, status = 200) {
+      res.writeHead(status, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(data));
+    }
+    if (req.headers.authorization !== 'Bearer test') return json({}, 401);
+    const url = new URL(req.url!, 'http://127.0.0.1');
+    const path = decodeURIComponent(url.pathname).replace('/v1/accounts/test/', '');
+    if (path === '/v1/accounts') return json({ items: [account] });
+    if (path === 'threads') return json({ items: native.fresh ? [] : threads });
+    if (path === 'contacts') {
+      if (!native.fresh) return json({ items: [] });
+      if (url.searchParams.get('cursor') === 'friend-page-2') {
+        return json({ items: [{ username: 'other', displayName: '青禾', relation: 'friend' }] });
+      }
+      return json({ items: [
+        { username: 'owner', relation: 'friend' },
+        { username: 'alice', displayName: '青禾', relation: 'friend', classification: { category: 'unknown' } },
+        { username: 'blocked', relation: 'friend', blocked: true },
+        { username: 'business', relation: 'friend', classification: { category: 'business' } },
+        { username: 'filehelper', relation: 'friend', classification: { category: 'system' } },
+      ], nextCursor: 'friend-page-2' });
+    }
+    if (path === 'groups') return json({ items: [
+      { roomId: 'room@chatroom', displayName: '读书会' },
+      { roomId: 'left@chatroom', displayName: '曾在的群', isInGroup: false },
+    ] });
+    if (path === 'auth/login') {
+      native.loginRequests++;
+      return json({ id: 'login-1', accountId: 'test', state: 'awaiting_scan',
+        result: { qrAvailable: true, qrGeneration: 1 } }, 202);
+    }
+    if (path === 'account-operations/login-1/qr') {
+      res.writeHead(200, { 'Content-Type': 'image/png' });
+      return res.end(Buffer.from('89504e470d0a1a0a', 'hex'));
+    }
+    if (path === 'account-operations/login-1') {
+      return json({ id: 'login-1', accountId: 'test', state: native.loginPhase });
+    }
+    if (path === 'events') return json({ items: [], nextCursor: String(events.length) });
+    if (path === 'events/stream') {
+      if (native.expired) return json({ error: { code: 'event_cursor_expired' } }, 409);
+      const from = url.searchParams.get('after')!;
+      after.push(from);
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.write(': connected\r\n\r\n');
+      for (const item of events.slice(Number(from))) res.write(packet(item));
+      streams.add(res);
+      res.on('close', () => streams.delete(res));
+      return;
+    }
+    if (path.startsWith('groups/')) return json({ member: { roomDisplayName: '墨鱼' } });
+    if (path === 'calls/current') return json({ capabilities: { directAudio: true, directVideo: true } });
+    if (path === 'custom-stickers') return json({ items: [{ id: 'saved', caption: '高兴' }] });
+    if (path === 'uploads') {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const form = Buffer.concat(chunks);
+      const data = form.subarray(form.indexOf('\r\n\r\n') + 4, form.lastIndexOf('\r\n--'));
+      uploads.push(data);
+      return json({ id: 'upload-' + uploads.length, byteLength: data.length,
+        sha256: createHash('sha256').update(data).digest('hex') }, 201);
+    }
+    if (path === 'sticker-preparations') return json({ accountId: 'test', id: 'prep', state: 'available' }, 202);
+    if (path.startsWith('messages/') && path.endsWith('/media')) {
+      const id = path.split('/')[1];
+      const media = attachments.get(id);
+      return json({ items: media ? [{ accountId: 'test', messageId: id, id, kind: media.kind,
+        variant: 'normal', contentType: media.mime, state: 'available', byteLength: media.data.length,
+        sha256: media.invalid ? 'bad' : createHash('sha256').update(media.data).digest('hex') }] : [] });
+    }
+    if (path.startsWith('media/')) {
+      const media = attachments.get(path.split('/')[1])!;
+      res.writeHead(200, { 'Content-Type': media.mime });
+      return res.end(media.data);
+    }
+    if (path.startsWith('messages/')) {
+      const row = messages.get(path.slice(9));
+      return row ? json(row) : json({}, 404);
+    }
+    if (path.startsWith('threads/')) return json({ items: [...messages.values()] });
+    if (path === 'sends/by-idempotency-key') {
+      native.lookups++;
+      const receipt = receipts.get(url.searchParams.get('key')!);
+      return receipt ? json(receipt) : json({}, 404);
+    }
+    if (path === 'sends') {
+      const key = String(req.headers['idempotency-key']);
+      let data = '';
+      for await (const chunk of req) data += chunk;
+      const body = JSON.parse(data);
+      sent.push({ key, body });
+      const receipt = { id: 'wx-test-' + sent.length, state: native.state, accountId: 'test',
+        ...(body.kind ? { threadId: body.threadId, serverMessageId: '1000900' } :
+          { id: 'wx-test', destination: native.mismatched ? 'wrong' : body.threadId, serverId: '1000900' }) };
+      receipts.set(key, receipt);
+      if (native.loseResponse) return res.destroy();
+      return json(receipt, 202);
+    }
+    json({}, 404);
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const api = new NativeClient((server.address() as AddressInfo).port, 'test');
+  const received: Array<{ type: string; text: string; senderKey?: string; origin?: string; blobs?: BlobRef[] }> = [];
+  const host: Pick<WorldHost, 'pushEvent' | 'blob'> = {
+    blob: handle => blobs.get(handle) ?? null,
+    async pushEvent(event) {
+      const refs = event.blobs?.map(item => {
+        if (!('bytes' in item)) throw new Error('expected original bytes');
+        const handle = 'log:' + createHash('sha256').update(item.bytes).digest('hex').slice(0, 20);
+        blobs.set(handle, { bytes: Buffer.from(item.bytes), mime: item.mime });
+        return { handle, mime: item.mime, name: item.name, fallbackText: item.fallbackText };
+      });
+      received.push({ ...event, blobs: refs });
+      return { type: event.type, ts: event.ts, source: event.source, text: event.text,
+        cursor: received.length, origin: 'external', blobs: refs };
+    },
+  };
+  function packet(event: WechatEvent) {
+    return 'id: ' + event.cursor + '\r\ndata: ' + JSON.stringify(event) + '\r\n\r\n';
+  }
+  function push(data: WechatEvent['data'], kind = 'message.committed') {
+    const event = { cursor: String(events.length + 1), kind, createdAt: new Date().toISOString(), data };
+    events.push(event);
+    for (const stream of streams) stream.write(packet(event));
+  }
+  function incoming(id: string, threadId = 'alice', overrides: Partial<Message> = {}, origin = 'live') {
+    const row: Message = { id, threadId, accountId: 'test', type: 1, direction: 'incoming',
+      senderId: threadId === 'room@chatroom' ? 'member' : threadId, serverId: '9007199254740993',
+      createdAt: new Date().toISOString(), body: '消息 ' + id, ...overrides };
+    messages.set(id, row);
+    push({ threadId, direction: row.direction, origin, messageId: id });
+  }
+  const cfg: WechatAgentConfigSection = { enabled: true };
+  const secrets = new Map<string, string>();
+  const ctx = { cfg, botName: '星河',
+    secret: (key: string) => secrets.get(key) || '',
+    storeSecret: (key: string, value: string) => { secrets.set(key, value); },
+    persist: (patch: Partial<WechatAgentConfigSection>) => {
+      for (const name of ['speechInput', 'speechOutput'] as const) {
+        if (patch[name]) Object.assign(cfg, { [name]: { ...cfg[name], ...patch[name] } });
+      }
+    },
+  } as WorldContext<WechatAgentConfigSection>;
+  const world = new WechatAgentWorld(dir, {
+    ready: () => true,
+    open: async () => ({ api, serverId: 'isolated' }),
+    close: async () => {},
+  }, ctx);
+  t.after(async () => {
+    await world.stop();
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    if (dirname(resolve(dir)) === resolve(tmpdir())) rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+  });
+  const invoke = (method: string, ...args: unknown[]) =>
+    world.webUi().invoke!('wechat', method, args) as Promise<Record<string, any>>;
+  const phase = async (desired: string) => {
+    const end = Date.now() + 5500;
+    while ((await invoke('state')).phase !== desired) {
+      if (Date.now() > end) throw new Error('没有进入 ' + desired);
+      await delay(10);
+    }
+  };
+  await world.start(host);
+  await phase(online ? 'online' : 'signin');
+  const grant = async (ids: string[], send = true) => {
+    const { binding } = await invoke('list');
+    return invoke('save', binding, ids, send);
+  };
+  const tool = (name: string, args: object) => world.tools().find(t => t.name === 'wechatagent_' + name)!
+    .handler({ ...args }, { role: 'main' } as ToolCallContext);
+  const reply = (ref: string, text = '收到', quote = false) => tool('reply', { ref, text, quote });
+  const ref = (n = 0) => JSON.parse(received[n].text).回复编号 as string;
+  return { account, world, host, native, sent, after, received, streams, invoke, phase, grant, attachments, uploads, blobs, threads,
+    incoming, push, messages, ref, reply, tool };
+}

@@ -1,0 +1,102 @@
+{
+  "name": "cortico-world-wechat-agent",
+  "version": "0.2.6",
+  "description": "让 Coopanion 在你选定的微信私聊和群聊中收发文字、图片、表情、文件、语音与视频，按聊天设置通话权限。仅支持 Windows x64，使用非官方微信客户端。",
+  "type": "module",
+  "license": "MIT",
+  "author": {
+    "name": "yingjvwairen",
+    "url": "https://github.com/yingjvwairen"
+  },
+  "homepage": "https://github.com/yingjvwairen/cortico-world-wechat-agent#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yingjvwairen/cortico-world-wechat-agent.git"
+  },
+  "bugs": {
+    "url": "https://github.com/yingjvwairen/cortico-world-wechat-agent/issues"
+  },
+  "keywords": [
+    "cortico-world",
+    "cortico",
+    "coopanion",
+    "wechat",
+    "微信",
+    "微信助手",
+    "语音通话",
+    "视频通话",
+    "chatbot"
+  ],
+  "os": [
+    "win32"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "engines": {
+    "node": ">=22.13"
+  },
+  "main": "./src/index.ts",
+  "cortico": {
+    "kind": "world",
+    "api": 6,
+    "displayName": "微信助手",
+    "tags": [
+      "im",
+      "voice",
+      "video",
+      "local",
+      "experimental",
+      "external-setup",
+      "high-cost",
+      "sensitive-data",
+      "unofficial-api"
+    ],
+    "describe": "describe.json",
+    "webUiClient": "panel/wechat.js",
+    "webUiStyle": "panel/wechat.css",
+    "icon": "assets/icon.svg",
+    "screenshots": [
+      "assets/chats.png",
+      "assets/calls.png",
+      "assets/speech.png"
+    ],
+    "locales": {
+      "zh": {
+        "displayName": "微信助手",
+        "description": "让 Coopanion 在你选定的微信私聊和群聊中收发文字、图片、表情、文件、语音与视频，按聊天设置通话权限。仅支持 Windows x64，使用非官方微信客户端。"
+      },
+      "en": {
+        "displayName": "WeChat Assistant",
+        "description": "Bring selected WeChat conversations into Coopanion. Exchange messages, files and media, and manage voice and video calls per chat. Windows x64 only. Uses an unofficial client."
+      }
+    }
+  },
+  "files": [
+    "src",
+    "panel",
+    "assets",
+    "describe.json",
+    "README.md",
+    "LICENSE",
+    "CHANGELOG.md"
+  ],
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --import tsx --test tests/*.test.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "@types/ws": "^8.18.2",
+    "cortico": "0.2.21",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2"
+  },
+  "dependencies": {
+    "ws": "8.22.0"
+  }
+}
