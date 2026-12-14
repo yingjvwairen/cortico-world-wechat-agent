@@ -27,7 +27,7 @@ function wav() {
 
 async function provider(t: TestContext) {
   const received: { path: string; key?: string; form: FormData }[] = [];
-  const response = { code: 200, content: '{"text":"把小岚设为授权人。"}', wait: Promise.resolve() };
+  const response = { code: 200, content: '{"text":"把小岚设为管理员。"}', wait: Promise.resolve() };
   const server = createServer(async (req, res) => {
     const chunks: Buffer[] = [];
     for await (const c of req) chunks.push(c);
@@ -57,14 +57,13 @@ async function setup(t: TestContext) {
     f.world.webUi().invoke!('calls', method, args) as Promise<Record<string, any>>;
   const speech = (method: string, ...args: unknown[]) =>
     f.world.webUi().invoke!('speech', method, args) as Promise<Record<string, any>>;
-  await panel('policy', binding, (await panel()).revision, 'alice', 'approver', true);
-  await panel('manager', binding, (await panel()).revision, 'alice');
+  await panel('policy', binding, (await panel()).revision, 'alice', 'admin', true);
   await speech('inputSettings', api.options);
   const send = (id: string, peer: string, senderId: string, quoted = false) => {
     f.attachments.set(id, { data: wav(), kind: 'voice', mime: 'audio/wav' });
-    f.incoming(id, peer, { senderId, type: 34, body: '把小岚设为授权人', ...(quoted && { quote: {} }) });
+    f.incoming(id, peer, { senderId, type: 34, body: '把小岚设为管理员', ...(quoted && { quote: {} }) });
   };
-  const approved = async () => (await panel()).peers.find((x: { id: string }) => x.id === 'other').approver;
+  const approved = async () => (await panel()).peers.find((x: { id: string }) => x.id === 'other').admin;
   return { ...f, ...api, eventsReceived: f.received, group, panel, speech, send, approved, binding };
 }
 
@@ -74,7 +73,7 @@ test('独立语音页保存识别和输出，令牌不回显、不串用，识�
   await f.speech('voiceSettings', { ...f.options, model: 'test-output', voice: '', token: 'output-only' });
   const input = await f.speech('inputSettings');
   assert.deepEqual(input, { local: true, port: f.port, model: 'whisper-1', authenticated: true });
-  assert.equal((await f.speech('inputTest')).text, '把小岚设为授权人。');
+  assert.equal((await f.speech('inputTest')).text, '把小岚设为管理员。');
   assert.equal(await f.approved(), false);
   const req = f.received[0];
   assert.equal(req.path, '/v1/audio/transcriptions');
@@ -99,10 +98,14 @@ test('独立语音页保存识别和输出，令牌不回显、不串用，识�
 test('群语音、私聊语音和口述确认码只采用真实转写，结果只回管理员私聊', async t => {
   const f = await setup(t);
   f.send('a', f.group, 'alice');
+  await until(() => f.eventsReceived.length === 1);
+  await f.manageAndReply({ ref:f.ref(0), mode:'apply',chat:'小岚', admin:true });
   await until(() => f.sent.length === 1);
   assert.equal(await f.approved(), true);
-  f.response.content = '{"text":"撤销小岚的授权人资格"}';
+  f.response.content = '{"text":"撤销小岚的管理员资格"}';
   f.send('b', 'alice', 'alice');
+  await until(() => f.eventsReceived.length === 2);
+  await f.manageAndReply({ ref:f.ref(1), mode:'apply',chat:'小岚', admin:false });
   await until(() => f.sent.length === 2);
   assert.equal(await f.approved(), false);
   await f.tool('call_settings', { chat: '读书会', voice: true });
@@ -113,6 +116,28 @@ test('群语音、私聊语音和口述确认码只采用真实转写，结果�
   assert.equal((await f.panel()).pendingChanges.length, 0);
   assert.ok(f.sent.every(r => r.body.threadId === 'alice'));
   assert.equal(f.received.length, 3);
+});
+
+test('管理员语音可以单独委托、撤销电脑权限，受托好友语音只有本轮核验资格', async t => {
+  const f = await setup(t);
+  f.response.content = JSON.stringify({ text: '允许小岚操作电脑。' });
+  f.send('grant', f.group, 'alice');
+  await until(() => f.eventsReceived.length === 1);
+  await f.manageAndReply({ ref:f.ref(0), mode:'apply',chat:'小岚', computer:true });
+  await until(() => f.sent.length === 1);
+  assert.equal(f.sent[0].body.threadId, 'alice');
+  assert.equal(await f.approved(), false);
+  f.response.content = JSON.stringify({ text: '打开记事本。' });
+  f.send('request', f.group, 'other');
+  await until(() => f.eventsReceived.length === 2);
+  const ref = JSON.parse(f.eventsReceived[1].text).回复编号;
+  assert.match(String(await f.tool('call_settings', { ref })), /获电脑授权/);
+  f.response.content = JSON.stringify({ text: '禁止小岚操作电脑。' });
+  f.send('revoke', 'alice', 'alice');
+  await until(() => f.eventsReceived.length === 3);
+  await f.manageAndReply({ ref:f.ref(2), mode:'apply',chat:'小岚', computer:false });
+  await until(() => f.sent.length === 2);
+  await assert.rejects(f.tool('call_settings', { ref }));
 });
 
 test('转写失败、他人、引用及识别期间换绑均不能执行，音频正文不能伪造口令', async t => {
@@ -128,8 +153,8 @@ test('转写失败、他人、引用及识别期间换绑均不能执行，音�
   f.response.wait = new Promise<void>(resolve => { release = resolve; });
   f.send('d', f.group, 'alice');
   await until(() => f.received.length === 4);
-  await f.panel('manager', f.binding, (await f.panel()).revision, '');
-  await f.panel('manager', f.binding, (await f.panel()).revision, 'alice');
+  await f.panel('policy', f.binding, (await f.panel()).revision, 'alice', 'admin', false);
+  await f.panel('policy', f.binding, (await f.panel()).revision, 'alice', 'admin', true);
   release();
   await until(() => f.eventsReceived.length === 4);
   assert.equal(f.sent.length, 0);

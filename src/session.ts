@@ -6,7 +6,11 @@ import type { BlobInput } from 'cortico/core/types.ts';
 import { Media, labels, mediaKind, normalizeReceipt, type ChatHost, type MediaJob, type MediaRequest } from './media.ts';
 import type { Speech } from './av.ts';
 import { Calls } from './calls.ts';
-import { CallPolicy, type PolicyState } from './call-policy.ts';
+import { CallPolicy, migratePolicy, retainPolicy, type PolicyState } from './call-policy.ts';
+import { ThreadHistory } from './history.ts';
+import { ComputerRequests } from './computer-requests.ts';
+import { packetInfo, packetResult, packetUnknown } from './red-packets.ts';
+import { SocialTools } from './social.ts';
 import { NativeClient, NativeError, segment, senderKey, type Account, type Contact, type Group, type Message, type SendReceipt,
   type Thread, type WechatEvent } from './native.ts';
 
@@ -25,10 +29,12 @@ interface ReplySource {
   createdAt: number;
   recalled?: boolean;
   replyAllowed: boolean;
-  managerSince?: number;
+  // Origin remains the group for read-back. Management answers go only to its authenticated author.
+  privateRecipient?: string;
+  packet?: { sender: string; openable: boolean; attempted?: boolean };
   handles?: string[];
   attachmentHashes?: string[];
-  pendingMedia?: { cursor: string; createdAt: string; adminSince?: number };
+  pendingMedia?: { cursor: string; createdAt: string; adminGrant?: string };
   attempt?: { digest: string; state: string; id?: string };
 }
 
@@ -48,12 +54,16 @@ const isThread = (thread: Thread) => thread.kind === 'direct' || thread.kind ===
 const finished = (state: string) => ['accepted', 'failed', 'cancelled', 'partial', 'expired'].includes(state);
 
 export function messageText(message: Message) {
+  if (message.summary?.kind === 'red_packet') return '[微信红包] ' + printable(message.summary.greeting || '');
+  if (message.summary?.kind === 'split_bill') return '[群收款] ' + printable(message.summary.title || '');
+  if (message.summary?.kind === 'transfer') return '[微信转账] ' +
+    printable([message.summary.amountText, message.summary.status, message.summary.memo].filter(Boolean).join(' · '));
+  if (message.link) return ['[微信分享]', message.link.title, message.link.description, message.link.url].filter(Boolean).join(' ');
   const labels: Record<number, string> = {
     3: '图片', 34: '语音', 43: '视频', 47: '表情', 49: '分享或文件', 10000: '微信通知',
   };
-  const content = message.body?.trim() || message.summary?.displayText || message.summary?.title;
-  const text = content || '[' + (labels[message.type] ?? '消息类型 ' + message.type) + ']';
-  return text.slice(0, 6000);
+  return message.body || message.summary?.displayText || message.summary?.title ||
+    '[' + (labels[message.type] ?? '消息类型 ' + message.type) + ']';
 }
 
 function receiptText(state: string) {
@@ -79,8 +89,11 @@ export class ChatSession {
   private readonly learned = new Map<string, Thread>();
   private readonly sending = new Set<string>();
   private readonly media: Media;
+  private readonly historyReader: ThreadHistory;
   readonly calls: Calls;
   readonly policy: CallPolicy;
+  readonly computer: ComputerRequests;
+  private readonly social: SocialTools;
   private readonly activeMedia = new Set<string>();
   private readTask?: Promise<void>;
   private stream?: AbortController;
@@ -98,11 +111,12 @@ export class ChatSession {
     private readonly host: ChatHost,
     speech: Speech,
     petPort: number,
-    botName: string,
   ) {
     if (!account.authenticated || !account.ownUsername) throw new Error('等待微信确认账号。');
     this.prefix = '/accounts/' + segment(account.id);
+    this.historyReader = new ThreadHistory(api, this.prefix, account.id);
     this.media = new Media(api, account.id, speech, host);
+    this.social = new SocialTools(api, account.id);
     const binding = hash([serverId, account.id, account.ownUsername]);
     mkdirSync(directory, { recursive: true });
     this.file = join(directory, binding + '.json');
@@ -112,23 +126,30 @@ export class ChatSession {
     if (this.state.binding !== binding || !/^\d{1,20}$/.test(this.state.cursor) ||
         !Array.isArray(this.state.grants) || !Array.isArray(this.state.sources) ||
         typeof this.state.send !== 'boolean') throw new Error('微信同步记录损坏，请核对数据目录。');
-    if (!this.state.callPolicy) {
+    if (this.state.callPolicy?.version !== 2) {
       const ids = this.state.autonomousCalls ?? [];
-      this.state.callPolicy = { revision: randomUUID(), pending: [], rules: this.state.grants
-        .filter(g => ids.includes(g.id)).map(g => ({ id: g.id, voice: true, video: true, approver: false })) };
+      this.state.callPolicy = migratePolicy(this.state.callPolicy ?? { rules: this.state.grants
+        .filter(g => ids.includes(g.id)).map(g => ({ id: g.id, voice: true, video: true })) }, this.state.grants);
       delete this.state.autonomousCalls;
       this.save(this.state);
     }
     this.policy = new CallPolicy(() => this.state.send ? this.state.grants : [],
-      () => this.state.callPolicy!, callPolicy => this.save({ ...this.state, callPolicy }), botName);
+      () => this.state.callPolicy!, callPolicy => {
+        this.save({ ...this.state, callPolicy });
+        this.computer.recheck();
+      });
+    this.computer = new ComputerRequests(this.policy, host.store);
     this.calls = new Calls(api, account.id, () => this.policy.peers(), host, speech, petPort,
       (peer, sender) => this.policy.identify(peer, sender), async (peer, sender, text, started) => {
+        if (this.changing || this.signal.aborted || !this.state.send) return false;
+        const response = await this.handleAction(peer, sender, text, started);
+        if (response) return true;
         if (this.changing || this.signal.aborted || !this.state.send) return false;
         const result = this.policy.fromChat(peer, sender, text, new Date(started).toISOString(), true);
         if (!result) return false;
         await this.notifyDecision(sender, result, randomUUID());
         return true;
-      });
+      }, this.computer);
   }
 
   private save(next: Checkpoint) {
@@ -154,6 +175,35 @@ export class ChatSession {
 
   private get signal() { return this.controller.signal; }
 
+  endTurn() {
+    this.computer.endTurn();
+    this.social.endTurn();
+  }
+
+  async nativeOperation(ref: string, args: Record<string, unknown>, signal: AbortSignal) {
+    if (this.changing || this.expired) throw new Error('请先核对微信连接与聊天范围。');
+    return this.social.invoke(ref, args, signal, {
+      admin: () => this.computer.adminRequest(ref, signal),
+      article: async () => {
+        const source = this.source(ref);
+        const check = () => {
+          signal.throwIfAborted();
+          if (this.changing || this.source(ref) !== source) throw new Error('消息来源已变化。');
+        };
+        const msg = await this.readMessage(source.messageId, source.threadId, signal);
+        check();
+        if (msg.type !== 49 || msg.recall || msg.direction !== 'incoming' || msg.serverId !== source.serverId) {
+          throw new Error('不是可读取的原始文章。');
+        }
+        return { id: msg.id, check };
+      },
+      stage: (handle, name) => {
+        const allowed = new Set(this.state.sources.find(row => row.ref === ref && !row.recalled)?.handles);
+        return this.media.stage(handle, name, allowed, signal);
+      },
+    });
+  }
+
   taskSignal(signal?: AbortSignal) {
     return signal ? AbortSignal.any([this.signal, signal]) : this.signal;
   }
@@ -164,38 +214,83 @@ export class ChatSession {
     }
     this.signal.throwIfAborted();
     if (method === 'policy') this.policy.update(args[1], args[2], args[3], args[4]);
-    else if (method === 'manager') this.policy.setManager(args[1], args[2]);
     else this.policy.decide(args[1], args[2]);
     await this.calls.recheck();
     return this.calls.snapshot();
   }
 
+  async confirmAction(args: Record<string, unknown>, signal: AbortSignal) {
+    if (this.changing || !this.state.send) throw new Error('暂不能确认微信操作。');
+    const proposal = await this.computer.propose(args, signal, async (kind, { peer, sender }) => {
+      const grant = this.policy.computerFor(peer, sender, Date.now());
+      if (!grant) throw new Error('发言人未获授权。');
+      return this.calls.prepareShare(args.callRef, kind, peer.id, sender, args.cameraIndex, () => {
+        const current = this.policy.computerFor(peer, sender, Date.now());
+        return current?.since === grant.since && current.grantId === grant.grantId && current.role === grant.role;
+      });
+    });
+    if (proposal.verified) return proposal.verified;
+    signal.throwIfAborted();
+    if (!proposal.sender || !proposal.message) throw new Error('未能生成操作确认。');
+    const receipt = await this.api.json<SendReceipt>(this.prefix + '/sends', signal,
+      { threadId: proposal.sender, text: proposal.message }, hash(['confirm', this.state.binding, args.ref]));
+    if (receipt.accountId !== this.account.id || receipt.destination !== proposal.sender ||
+        !['queued', 'submitting', 'accepted'].includes(receipt.state)) {
+      throw new Error('确认通知发送结果未知，不执行操作。');
+    }
+    return (proposal.inGroup ? '已在原群提示原发起人确认。' : '已私聊原发起人。') + '请等待确认事件，未确认不得执行。';
+  }
+
+  private async handleAction(peer: { id: string; name: string; kind: string }, sender: string, text: string, started: number) {
+    const permission = this.policy.computerFor(peer, sender, started);
+    if (!permission || !this.state.send || this.changing || this.signal.aborted) return false;
+    if (/^(停止共享|停止共享画面|停止共享桌面|停止共享屏幕|关闭摄像头|停止共享摄像头)[。！!]?$/u.test(text.trim())) {
+      const stopped = this.calls.stopSharing(sender, permission.role === '管理员');
+      if (permission.role !== '获电脑授权的群成员') {
+        await this.notifyDecision(sender, stopped ? '已停止微信远程共享。' : '没有可停止的微信远程共享。', randomUUID());
+      }
+      return true;
+    }
+    const answer = await this.computer.answer(peer, sender, text, started, this.signal);
+    if (!answer) return false;
+    if ('ref' in answer && answer.ref) {
+      await this.host.pushEvent({
+        type: 'wechatagent.confirmation', source: 'wechatagent', origin: 'external',
+        ts: new Date().toISOString(), senderKey: senderKey(this.account.id, sender),
+        text: JSON.stringify({ 操作确认: '发起人已确认。仅用下列编号调用 wechatagent_call_settings 读取本次范围。',
+          核验编号: answer.ref }), meta: { computerRef: answer.ref },
+      }, { trigger: 'flush' });
+    }
+    if (permission.role !== '获电脑授权的群成员') await this.notifyDecision(sender, answer.result, randomUUID());
+    return true;
+  }
+
   async proposePolicy(args: Record<string, unknown>, signal: AbortSignal) {
     signal.throwIfAborted();
     if (this.changing || !this.state.send) throw new Error('请先保存接入聊天并允许回复。');
-    const { ref, ...request } = args;
-    let manager;
-    if (request.approver !== undefined && typeof ref === 'string' && ref.startsWith('call:')) {
-      manager = this.calls.managerForUtterance(ref);
-    } else if (request.approver !== undefined) {
-      if (typeof ref !== 'string') throw new Error('名单申请需要管理员账号本人的原消息或通话发言。');
-      const source = this.source(ref);
-      const peer = this.state.grants.find(p => p.id === source.threadId);
-      if (!peer || !source.replyAllowed || source.managerSince === undefined || source.attempt ||
-          Date.now() - source.createdAt > 600000) {
-        throw new Error('请使用管理员账号最近发来的有效请求。');
+    const { ref, mode, ...request } = args;
+    if (typeof ref === 'string' && mode === undefined && !Object.keys(request).length) return this.computer.verify(ref, signal);
+    if (ref !== undefined && typeof ref !== 'string') throw new Error('需要有效的管理员原发言编号。');
+    const owner = typeof ref === 'string' ? await this.computer.manager(ref, signal) : undefined;
+    owner?.check();
+    if (mode !== undefined && mode !== 'ask') {
+      if (!owner || typeof ref !== 'string') throw new Error('需要已核验的管理员本轮原始发言。');
+      const source = this.state.sources.find(s => s.ref === ref);
+      if (source?.attempt || this.sending.has(ref)) throw new Error('这条消息已有回复，不能更改管理结果的投递范围。');
+      if (mode !== 'list') owner.consume();
+      const result = this.policy.manage(owner.actor, owner.origin, mode, request);
+      if (source) {
+        source.privateRecipient = owner.actor.id;
+        this.save(this.state);
+        await this.calls.recheck().catch(() => { this.problem = '请核对当前通话状态。'; });
+        return JSON.stringify({ 处理结果: result, 私聊通知: '尚未发送',
+          提示: '请用 wechatagent_reply、当前 ref 和自己的话回答本人。程序会直接送到发起人私聊，不要引用或另发群消息。' });
       }
-      const msg = await this.readMessage(source.messageId, source.threadId, signal);
-      signal.throwIfAborted();
-      if (this.changing || this.source(ref) !== source || !this.state.send || !this.state.grants.includes(peer) ||
-          (msg.type !== 1 && msg.type !== 34) || msg.direction !== 'incoming' ||
-          msg.quote || msg.recall || msg.serverId !== source.serverId) {
-        throw new Error('无法核验管理员账号的原始消息。');
-      }
-      manager = this.policy.managerFor(peer, msg.senderId, msg.createdAt);
-      if (manager?.since !== source.managerSince) throw new Error('管理员账号绑定已变化。');
+      const delivered = await this.notifyDecision(owner.actor.id, result, ref);
+      return JSON.stringify({ 处理结果: result, 私聊通知: delivered ? '已提交' : '未确认', 提示: '不要再发一遍，不在群里或通话中公布。' });
     }
-    const proposal = this.policy.propose(request, manager);
+    const privileged = !!owner;
+    const proposal = this.policy.propose(request, owner?.actor);
     if (!proposal.requestId || !proposal.approvers?.length) return proposal.info;
     const notifications = await Promise.allSettled(proposal.approvers.map(async approver => {
       const key = hash(['policy', proposal.requestId, approver.id]);
@@ -205,7 +300,8 @@ export class ChatSession {
         ['queued', 'submitting', 'accepted'].includes(receipt.state);
     }));
     return proposal.info + (notifications.some(r => r.status === 'fulfilled' && r.value)
-      ? '已向授权人提交微信私聊通知。' : '微信通知未确认，可在本机通话页处理。');
+      ? privileged ? '已私聊通知管理员。' : '已向授权人提交微信私聊通知。'
+      : '微信通知未确认，可在本机通话页处理。');
   }
 
   async list(search: string, cursor: string) {
@@ -272,17 +368,15 @@ export class ChatSession {
       });
       this.signal.throwIfAborted();
       const restart = this.expired || !previous.size;
-      const sources = restart ? [] : this.state.sources.filter(row => ids.includes(row.threadId))
+      const sources = restart ? [] : this.state.sources.filter(row => ids.includes(row.threadId) && (!row.privateRecipient || ids.includes(row.privateRecipient)))
         .map(row => send ? row : { ...row, replyAllowed: false });
       const policy = this.state.callPolicy!;
-      const rules = policy.rules.filter(rule => ids.includes(rule.id));
-      const revoke = !send || policy.rules.some(r => r.approver && !ids.includes(r.id));
       this.save({ ...this.state, grants, sources, send: send && grants.length > 0,
-        callPolicy: { revision: randomUUID(), rules,
-          manager: policy.manager && ids.includes(policy.manager.id) ? policy.manager : undefined,
-          pending: revoke ? [] : policy.pending.filter(p => ids.includes(p.target)) },
+        callPolicy: retainPolicy(policy, ids, send),
         cursor: restart ? boundary.nextCursor : this.state.cursor });
       this.expired = false;
+      this.computer.invalidate();
+      this.social.endTurn();
       this.problem = '';
       this.start();
       await this.calls.recheck();
@@ -307,6 +401,7 @@ export class ChatSession {
 
   async stop() {
     this.controller.abort();
+    this.computer.invalidate();
     await Promise.all([this.readTask, this.calls.stop()]);
   }
 
@@ -353,7 +448,7 @@ export class ChatSession {
     const { data, cursor } = event;
     const destination = data.destination || data.threadId;
     if (['send.updated', 'job.updated'].includes(event.kind) && data.id && data.accountId === this.account.id && data.state && destination) {
-      const target = this.state.sources.find(row => row.attempt?.id === data.id && row.threadId === destination);
+      const target = this.state.sources.find(row => row.attempt?.id === data.id && (row.privateRecipient ?? row.threadId) === destination);
       if (target?.attempt && !finished(target.attempt.state)) {
         this.recordReceipt(target, normalizeReceipt({ ...data, id: data.id, state: data.state,
           threadId: destination, accountId: data.accountId }));
@@ -388,11 +483,13 @@ export class ChatSession {
 
   private async notifyDecision(recipient: string, text: string, ref: string) {
     // Administrative results always return to the verified sender, even for a group command.
-    await Promise.all([
+    const [, receipt] = await Promise.all([
       this.calls.recheck().catch(() => { this.problem = '设置已更改，请核对当前通话状态。'; }),
-      this.api.json(this.prefix + '/sends', this.signal, { threadId: recipient, text }, 'approval-' + ref)
+      this.api.json<SendReceipt>(this.prefix + '/sends', this.signal, { threadId: recipient, text }, 'approval-' + ref)
         .catch(() => { this.problem = '审批已处理，微信确认消息未送达。'; }),
     ]);
+    return !!receipt && receipt.accountId === this.account.id && receipt.destination === recipient &&
+      ['queued','submitting','accepted'].includes(receipt.state);
   }
 
   private async incoming(grant: Grant, event: WechatEvent, id: string) {
@@ -408,6 +505,11 @@ export class ChatSession {
     if (msg.recall || msg.direction !== 'incoming' || msg.senderId === this.account.ownUsername) return;
     if (this.state.send && msg.senderId && msg.type === 1 && !msg.quote && !msg.mentions?.all &&
         !this.signal.aborted && this.state.grants.includes(grant)) {
+      if (await this.handleAction(grant, msg.senderId, msg.body || '', Date.parse(msg.createdAt || ''))) {
+        this.save({ ...this.state, cursor: event.cursor });
+        return;
+      }
+      if (this.signal.aborted || !this.state.grants.includes(grant)) return;
       const decision = this.policy.fromChat(grant, msg.senderId, msg.body || '', msg.createdAt);
       if (decision) {
         this.save({ ...this.state, cursor: event.cursor });
@@ -424,9 +526,9 @@ export class ChatSession {
     };
     if (mediaKind(msg)) {
       // Persist before downloading. A slow attachment must not stall the event stream or a recall.
-      const adminSince = msg.type === 34 && !msg.quote && source.replyAllowed
-        ? this.policy.managerFor(grant, msg.senderId, msg.createdAt)?.since : undefined;
-      source.pendingMedia = { cursor: event.cursor, createdAt: event.createdAt, adminSince };
+      const adminGrant = msg.type === 34 && !msg.quote && source.replyAllowed
+        ? this.policy.managerFor(grant, msg.senderId, msg.createdAt)?.grantId : undefined;
+      source.pendingMedia = { cursor: event.cursor, createdAt: event.createdAt, adminGrant };
       this.save({ ...this.state, sources: [...this.state.sources, source].slice(-500), cursor: event.cursor });
       this.drainMedia();
       return;
@@ -469,11 +571,21 @@ export class ChatSession {
         const fresh = await this.readMessage(row.messageId, row.threadId, signal);
         if (current() && !fresh.recall && fresh.direction === 'incoming' && fresh.serverId === row.serverId) {
           // Only a freshly decoded original can be a command. Never parse a caption, fallback or model answer.
-          if (kind === 'voice' && fresh.type === 34 && !fresh.quote && !message.quote && data?.transcript &&
+          if (kind === 'voice' && !fresh.mentions?.all && fresh.type === 34 && !fresh.quote && !message.quote && data?.transcript &&
               fresh.senderId && fresh.senderId === message.senderId && fresh.createdAt === message.createdAt &&
-              row.replyAllowed && this.state.send && pending.adminSince !== undefined &&
-              this.policy.managerFor(grant, fresh.senderId, fresh.createdAt)?.since === pending.adminSince) {
-            const decision = this.policy.fromChat(grant, fresh.senderId, data.transcript, fresh.createdAt, true);
+              row.replyAllowed && this.state.send) {
+            const consumed = await this.handleAction(grant, fresh.senderId, data.transcript, Date.parse(fresh.createdAt || ''));
+            if (!current()) return;
+            const sameAuthority = pending.adminGrant &&
+              this.policy.managerFor(grant, fresh.senderId, fresh.createdAt)?.grantId === pending.adminGrant;
+            const decision = !consumed && sameAuthority &&
+              this.policy.fromChat(grant, fresh.senderId, data.transcript, fresh.createdAt, true);
+            if (consumed) {
+              row.replyAllowed = false;
+              delete row.pendingMedia;
+              this.save(this.state);
+              return;
+            }
             if (decision) {
               row.replyAllowed = false;
               delete row.pendingMedia;
@@ -482,7 +594,9 @@ export class ChatSession {
               return;
             }
           }
-          await this.deliver(row, grant, event, fresh, data?.blobs ?? []);
+          const verifiedAudio = !!data?.transcript && kind === 'voice' && !message.quote &&
+            message.senderId === fresh.senderId && message.createdAt === fresh.createdAt;
+          await this.deliver(row, grant, event, fresh, data?.blobs ?? [], verifiedAudio ? data?.transcript : undefined);
         }
       }
     } catch (error) {
@@ -494,32 +608,56 @@ export class ChatSession {
     }
   }
 
-  private async deliver(source: ReplySource, grant: Grant, event: WechatEvent, msg: Message, blobs?: BlobInput[]) {
+  private async deliver(source: ReplySource, grant: Grant, event: WechatEvent, msg: Message,
+    blobs?: BlobInput[], transcript?: string) {
     const sender = msg.summary?.kind === 'pat' ? msg.summary.fromId ?? msg.senderId : msg.senderId;
     const name = await this.senderName(grant, sender);
     if (!this.state.grants.includes(grant) || this.signal.aborted || source.recalled) return;
     const kind = mediaKind(msg);
     const notification = msg.type === 10000 || msg.summary?.kind === 'pat' || !msg.senderId;
     const identity = !notification && this.policy.identify(grant, msg.senderId);
-    if (identity && source.replyAllowed && !msg.quote && (msg.type === 1 || (msg.type === 34 && blobs?.length)) &&
-        this.policy.managerFor(grant, msg.senderId, msg.createdAt)) source.managerSince = identity.since;
+    const body = transcript || messageText(msg);
+    const packet = packetInfo(msg, this.account.ownUsername!);
+    if (packet?.可查询 && msg.senderId && (grant.kind === 'group' || grant.id === msg.senderId)) {
+      source.packet = { sender: msg.senderId, openable: packet.可尝试领取 && source.replyAllowed };
+    }
+    // A voice note may finish downloading during the next call. Bind by original arrival time.
+    const callRef = this.calls.videoRefFor(grant.id, Date.parse(event.createdAt));
+    const computer = source.replyAllowed && this.state.send && !notification && !!msg.senderId && !msg.quote && !msg.mentions?.all &&
+      ((msg.type === 1 && !!msg.body?.trim()) || (msg.type === 34 && !!transcript)) &&
+      this.computer.offer(source.ref, grant, msg.senderId, Date.parse(msg.createdAt || ''),
+        () => source.replyAllowed && !source.recalled && this.state.send && !this.changing &&
+          !this.signal.aborted && this.state.grants.includes(grant),
+        async signal => {
+          const original = await this.readMessage(source.messageId, grant.id, signal);
+          return this.state.sources.includes(source) && original.direction === 'incoming' &&
+            !original.recall && !original.quote && !original.mentions?.all && original.type === msg.type && original.senderId === msg.senderId &&
+            original.serverId === msg.serverId && original.createdAt === msg.createdAt && original.body === msg.body;
+        }, msg.type === 34 ? transcript : msg.body || '', callRef);
     const fields = {
-      发送者: printable(name), 发送者标识: sender, 回复编号: source.ref, 内容: messageText(msg),
+      发送者: printable(name), 发送者标识: sender, 回复编号: source.ref,
+      内容: body.length > 6000 ? body.slice(0, 6000).replace(/[\uD800-\uDBFF]$/, '') : body,
+      ...(body.length > 6000 && { 正文未完: true }),
       允许回复: source.replyAllowed && this.state.send,
+      ...(packet && { 红包: { ...packet, 可查询: !!source.packet, 可尝试领取: !!source.packet?.openable } }),
       ...(identity && { 管理员账号: identity.name, 待确认申请数: identity.pending }),
-      ...(source.managerSince !== undefined && { 可申请名单变更: true }),
+      ...(computer && { 可核验电脑操作: true }),
+      ...(computer && callRef && { 通话编号: callRef }),
+      ...(computer && identity && { 可申请名单变更: true }),
       ...(kind && { 附件类型: labels[kind], 附件状态: blobs?.length ? '已附原件' : '原件暂不可用，可调用读取附件工具' }),
       ...(msg.summary?.targetsSelf && { 拍了拍你: true }),
       ...(msg.mentions?.self && { 提及你: true }), ...(msg.mentions?.all && { 提及所有人: true }),
       ...(msg.quote?.embeddedText && { 引用: msg.quote.embeddedText.slice(0, 1000) }),
     };
     const delivered = await this.emit(grant, event, notification ? 'notice' : 'message', fields, blobs,
-      notification || (grant.kind === 'direct' && sender !== grant.id) ? undefined : sender ?? undefined);
+      notification || (grant.kind === 'direct' && sender !== grant.id) ? undefined : sender ?? undefined,
+      computer ? source.ref : undefined, source.packet?.openable);
     if (delivered.blobs) source.handles = delivered.blobs.map(blob => blob.handle);
     this.received++;
   }
 
-  private async emit(grant: Grant, event: WechatEvent, kind: string, fields: object, blobs?: BlobInput[], sender?: string) {
+  private async emit(grant: Grant, event: WechatEvent, kind: string, fields: object, blobs?: BlobInput[], sender?: string,
+    computerRef?: string, immediate = false) {
     const lane = hash([this.state.binding, grant.id]).slice(0, 16);
     const friend = sender && this.state.grants.find(g => g.kind === 'direct' && g.id === sender);
     return this.host.pushEvent({
@@ -528,8 +666,8 @@ export class ChatSession {
       text: JSON.stringify({ 渠道: '微信', 类型: grant.kind === 'group' ? '群聊' : '私聊',
         会话: printable(grant.name), 会话编号: lane, ...fields,
         ...(friend && grant.kind === 'group' && { 已接入好友: printable(friend.name) }) }),
-      meta: { eventCursor: event.cursor, messageId: event.data.messageId, threadId: grant.id },
-    }, { trigger: 'debounce' });
+      meta: { eventCursor: event.cursor, messageId: event.data.messageId, threadId: grant.id, computerRef },
+    }, { trigger: immediate ? 'flush' : 'debounce' });
   }
 
   private source(ref: string) {
@@ -540,19 +678,20 @@ export class ChatSession {
     return source;
   }
 
-  async history(ref: string, signal: AbortSignal) {
+  async history(ref: string, signal: AbortSignal, args: Record<string, unknown> = {}) {
     const source = this.source(ref);
-    const page = await this.api.json<{ items: Message[] }>(
-      this.prefix + '/threads/' + segment(source.threadId) + '/messages?limit=12', signal);
-    this.signal.throwIfAborted();
-    if (this.source(ref) !== source) throw new Error('消息来源已变化。');
     const grant = this.state.grants.find(g => g.id === source.threadId)!;
-    return JSON.stringify(page.items.filter(m => m.accountId === this.account.id &&
-      m.threadId === source.threadId && !m.recall).slice(0, 12).map(m => ({
-        时间: m.createdAt, 发送者: m.direction === 'outgoing' ? '我' : m.senderId, 内容: messageText(m).slice(0, 500),
-        管理员账号: m.direction === 'incoming' && m.type !== 10000
-          ? this.policy.identify(grant, m.senderId)?.name : undefined,
-      })));
+    return this.historyReader.read({
+      ref, thread: grant.id, text: messageText,
+      evidence: m => this.computer.contextRef(ref, hash([this.state.binding, grant.id, m.id]).slice(0, 24)),
+      check: () => {
+        this.signal.throwIfAborted();
+        if (this.source(ref) !== source || !this.state.grants.includes(grant)) throw new Error('消息来源已变化。');
+      },
+      recalled: m => this.state.sources.some(s => s.threadId === grant.id && s.messageId === m.id && s.recalled),
+      manager: m => m.direction === 'incoming' && m.type !== 10000
+        ? this.policy.identify(grant, m.senderId)?.name : undefined,
+    }, args, signal);
   }
 
   async attachment(ref: string, signal: AbortSignal) {
@@ -567,6 +706,41 @@ export class ChatSession {
     source.attachmentHashes = blobs.flatMap(b => 'bytes' in b ? [createHash('sha256').update(b.bytes).digest('hex')] : []);
     this.save(this.state);
     return { text: '已取得这条消息的附件。', blobs };
+  }
+
+  async redPacket(ref: string, action: 'inspect' | 'open', signal: AbortSignal) {
+    const source = this.source(ref);
+    const packet = source.packet;
+    if (!packet) throw new Error('请使用本账号收到的普通微信红包原消息编号。');
+    const check = () => {
+      signal.throwIfAborted();
+      if (this.changing || this.source(ref) !== source) throw new Error('红包消息来源已变化。');
+      if (action === 'open' && (!this.state.send || !source.replyAllowed || !packet.openable ||
+          packet.attempted || this.expired)) throw new Error('本条不可领取或已尝试领取，请仅查询状态。');
+    };
+    check();
+    const msg = await this.readMessage(source.messageId, source.threadId, signal);
+    check();
+    const info = packetInfo(msg, this.account.ownUsername!);
+    if (!info?.可查询 || msg.recall ||
+        msg.direction !== 'incoming' || msg.senderId !== packet.sender || msg.serverId !== source.serverId) {
+      throw new Error('原红包已撤回或来源不匹配。');
+    }
+    if (action === 'open') {
+      if (!info.可尝试领取) return JSON.stringify({ 结果: '不可领取', 状态: info.状态 });
+      // Persist before dispatch. A lost response or a restart must not trigger another claim.
+      packet.attempted = true;
+      this.save(this.state);
+    }
+    try {
+      const result = await this.api.packet(this.account.id, msg.id, action, signal);
+      if (this.changing || this.source(ref) !== source) throw new Error('红包消息来源已变化。');
+      return packetResult(msg.id, action, result);
+    } catch (error) {
+      signal.throwIfAborted();
+      if (action === 'inspect') throw error;
+      return packetUnknown;
+    }
   }
 
   async stickers(ref: string, signal: AbortSignal) {
@@ -593,6 +767,7 @@ export class ChatSession {
       }
       if (!source.replyAllowed) throw new Error('接收这条消息时未授权回复。');
       if (Date.now() - source.createdAt > 30 * 60000) throw new Error('本次回复已过期。');
+      if (source.privateRecipient && (quote || media)) throw new Error('管理结果仅允许文字私聊，不引用原消息或附带媒体。');
       const localSources = this.state.sources.filter(row => !row.recalled && row.threadId === source.threadId);
       const handles = new Set(localSources.flatMap(row => row.handles || []));
       if (media?.handle?.startsWith('log:') && !handles.has(media.handle)) {
@@ -613,9 +788,14 @@ export class ChatSession {
       if (!active?.authenticated || active.connection !== 'online') throw new Error('微信账号已变化或离线。');
       signal.throwIfAborted();
       this.signal.throwIfAborted();
-      if (!this.state.send || this.source(ref) !== source) throw new Error('回复授权已变化。');
-      const body = prepared ? { threadId: source.threadId, ...prepared } : {
-        threadId: source.threadId, text, ...(quote && { quote: { messageId: source.messageId, serverId: source.serverId } }),
+      if (!this.state.send || this.changing || this.source(ref) !== source) throw new Error('回复授权已变化。');
+      const threadId = source.privateRecipient ?? source.threadId;
+      if (source.privateRecipient && (message.senderId !== threadId || message.quote ||
+          !this.state.grants.some(g => g.kind === 'direct' && g.id === threadId))) {
+        throw new Error('管理员原发言或私聊已失效，未向其他聊天发送。');
+      }
+      const body = prepared ? { threadId, ...prepared } : {
+        threadId, text, ...(quote && { quote: { messageId: source.messageId, serverId: source.serverId } }),
       };
       // Persist before dispatch. A lost HTTP response only permits a lookup with this same key.
       source.attempt = { digest, state: 'submitting' };
@@ -640,7 +820,7 @@ export class ChatSession {
 
   private recordReceipt(source: ReplySource, receipt?: SendReceipt) {
     if (source.attempt && finished(source.attempt.state)) return receiptText(source.attempt.state);
-    if (receipt && (!receipt.id || receipt.accountId !== this.account.id || receipt.destination !== source.threadId ||
+    if (receipt && (!receipt.id || receipt.accountId !== this.account.id || receipt.destination !== (source.privateRecipient ?? source.threadId) ||
         (source.attempt?.id && source.attempt.id !== receipt.id))) {
       throw new Error('回执与原聊天不一致，请人工核对。');
     }

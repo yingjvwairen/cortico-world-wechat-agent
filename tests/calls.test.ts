@@ -10,6 +10,7 @@ import { Calls } from '../src/calls.ts';
 import { NativeClient } from '../src/native.ts';
 import { LocalSpeech } from '../src/av.ts';
 import { CallPolicy, type PolicyState } from '../src/call-policy.ts';
+import { ComputerRequests } from '../src/computer-requests.ts';
 import { until } from './fixture.ts';
 
 class MockSpeech extends LocalSpeech {
@@ -89,25 +90,28 @@ async function setup(t: TestContext, incoming: boolean, group = false, enabled =
   let authorized = true;
   const speech = new MockSpeech('.');
   const notices: string[] = [];
-  let state: PolicyState = { manager: { id: 'alice', since: 1 }, revision: '0', pending: [],
-    rules: [{ id: 'alice', voice: true, video: true, approver: true }] };
+  let state: PolicyState = { version: 2, revision: '0', pending: [],
+    rules: [{ id: 'alice', voice: true, video: true, adminGrant: {id: 'a', since: 1} }] };
   const policy = new CallPolicy(() => [
     { id: 'alice', name: '青禾', kind: 'direct' },
     { id: 'other', name: '小岚', kind: 'direct' },
     { id: 'room@chatroom', name: '读书会', kind: 'group' },
   ], () => state, next => { state = next; });
+  const computer = new ComputerRequests(policy);
   const manager = new Calls(new NativeClient(port, 'fixture'), 'fixture', () =>
     authorized ? [{ id: group ? 'room@chatroom' : 'alice', name: '小鱼', kind: group ? 'group' : 'direct',
       voice: enabled && incoming, video: enabled && !incoming }] : [], {
     async pushEvent(e) {
       events.push(e.text);
+      computer.settle([{ type: e.type, ts: e.ts, source: e.source, text: e.text, cursor: events.length,
+        origin: 'external', meta: e.meta }], 'delivered');
       return { cursor: events.length, source: e.source, ts: e.ts, type: e.type, text: e.text, origin: 'external' };
     },
   }, speech, port, (peer, sender) => policy.identify(peer, sender), async (peer, sender, text, started) => {
     const result = policy.fromChat(peer, sender, text, new Date(started).toISOString(), true);
     if (result) notices.push(result);
     return !!result;
-  });
+  }, computer);
   t.after(async () => {
     await manager.stop();
     for (const socket of ws.clients) socket.terminate();
@@ -115,10 +119,10 @@ async function setup(t: TestContext, incoming: boolean, group = false, enabled =
     server.closeAllConnections();
     await new Promise<void>(resolve => server.close(() => resolve()));
   });
-  return { manager, packets, events, commands, snapshot, speech, notices, policy, send: (data: Buffer) => upstream!.send(data),
-    member: (revision: number, contactId: string, membership: string) =>
+  return { manager, packets, events, commands, snapshot, speech, notices, policy, computer, send: (data: Buffer) => upstream!.send(data),
+    member: (revision: number, contactId: string, membership: string, participantId = 'p1') =>
       control!.send(JSON.stringify({ type: 'participant.updated', callId: 'call-1', revision,
-        participant: { contactId, participantId: 'p1', membership } })),
+        participant: { contactId, participantId, membership } })),
     revoke: async () => { authorized = false; await manager.recheck(); } };
 }
 
@@ -146,10 +150,13 @@ test('微信语音来电由面板接听，收音、分句、向 Coo 投递、语
   await until(() => f.events.some(e => e.includes('你能看到我吗')));
   const spoken = JSON.parse(f.events.find(e => e.includes('你能看到我吗'))!);
   assert.equal(spoken.管理员账号, '青禾');
-  assert.equal(f.manager.managerForUtterance(spoken.发言编号)?.id, 'alice');
-  assert.equal(f.manager.managerForUtterance(callRef), undefined);
+  assert.equal((await f.computer.manager(spoken.发言编号, AbortSignal.timeout(1000))).actor.id, 'alice');
+  await assert.rejects(f.computer.manager(callRef, AbortSignal.timeout(1000)));
+  assert.equal(spoken.可核验电脑操作, true);
+  assert.match(await f.computer.verify(spoken.发言编号, AbortSignal.timeout(1000)), /管理员/);
   await f.manager.invoke('end', [callRef]);
-  assert.equal(f.manager.managerForUtterance(spoken.发言编号), undefined);
+  await assert.rejects(f.computer.verify(spoken.发言编号, AbortSignal.timeout(1000)));
+  await assert.rejects(f.computer.manager(spoken.发言编号, AbortSignal.timeout(1000)));
   assert.ok(f.commands.includes('call.hangup'));
   assert.equal(f.manager.snapshot().active, null);
   await assert.rejects(f.manager.tool('wechatagent_say', { callRef, text: '再见' }, AbortSignal.timeout(500)));
@@ -193,26 +200,74 @@ for (const kind of ['voice', 'video']) {
     const spoken = await say();
     assert.equal(spoken.发言人, 'alice');
     assert.equal(spoken.管理员账号, '青禾');
-    assert.equal(f.manager.managerForUtterance(spoken.发言编号)?.id, 'alice');
-    f.speech.text = '把小岚设为授权人。';
-    await say(true);
-    assert.equal(f.policy.peers().find(p => p.id === 'other')?.approver, true);
+    assert.equal(spoken.可核验电脑操作, true);
+    assert.equal((await f.computer.manager(spoken.发言编号, AbortSignal.timeout(1000))).actor.id, 'alice');
+    f.speech.text = '把小岚设为管理员。';
+    const appoint = await say();
+    const owner = await f.computer.manager(appoint.发言编号, AbortSignal.timeout(1000));
+    owner.consume();
+    f.policy.manage(owner.actor, owner.origin, 'apply', {chat:'小岚',admin:true});
+    assert.equal(f.policy.peers().find(p => p.id === 'other')?.admin, true);
     const proposal = f.policy.propose({ chat: '读书会', video: true });
     const code = /同意 (\d{8})/.exec(proposal.message!)![1];
     f.speech.text = '同意，' + code + '。';
     await say(true);
     assert.equal(f.policy.peers().find(p => p.kind === 'group')?.video, true);
     f.member(4, 'alice', 'left');
-    await until(() => !f.manager.managerForUtterance(spoken.发言编号));
+    await delay(100);
+    await assert.rejects(f.computer.manager(spoken.发言编号, AbortSignal.timeout(1000)));
+    await assert.rejects(f.computer.verify(spoken.发言编号, AbortSignal.timeout(1000)));
+    f.policy.update(f.policy.snapshot().revision, 'other', 'admin', false);
     f.member(5, 'other', 'joined');
     await delay(60);
-    f.speech.text = '撤销小岚的授权人资格。';
+    f.speech.text = '撤销小岚的管理员资格。';
     const other = await say();
-    assert.equal(f.policy.peers().find(p => p.id === 'other')?.approver, true);
+    assert.equal(f.policy.peers().find(p => p.id === 'other')?.admin, false);
     assert.equal(other.发言人, 'other');
     assert.equal(other.可申请名单变更, false);
+    assert.equal(other.可核验电脑操作, undefined);
+    f.policy.update(f.policy.snapshot().revision, 'other', 'computer', true);
+    f.speech.text = '请帮我打开记事本';
+    const delegated = await say();
+    assert.equal(delegated.可申请名单变更, false);
+    assert.equal(delegated.可核验电脑操作, true);
+    await assert.rejects(f.computer.manager(delegated.发言编号, AbortSignal.timeout(1000)));
+    assert.match(await f.computer.verify(delegated.发言编号, AbortSignal.timeout(1000)), /获电脑授权/);
+    f.policy.update(f.policy.snapshot().revision, 'other', 'computer', false);
+    await assert.rejects(f.computer.verify(delegated.发言编号, AbortSignal.timeout(1000)));
   });
 }
+
+test('群视频须单独授权群。新成员加入不打断已有画面权限，撤销后收回，测试不采集桌面', async t => {
+  const f = await setup(t, false, true);
+  await f.manager.poll();
+  const signal = AbortSignal.timeout(7000);
+  await f.manager.tool('wechatagent_invitation', {
+    ref: f.manager.snapshot().incoming!.id, action: 'join', kind: 'video',
+  }, signal);
+  await until(() => f.manager.snapshot().active?.phase === 'connected');
+  const ref = f.manager.snapshot().active!.ref;
+  const group = 'room@chatroom';
+  f.member(3, 'alice', 'joined');
+  await delay(40);
+  const prepare = () => f.manager.prepareShare(ref, 'desktop', group, 'alice', undefined, () => true);
+  await assert.rejects(prepare());
+  await assert.rejects(f.manager.invoke('allow', [ref, true, '']));
+  f.policy.update(f.policy.snapshot().revision, group, 'computer', true);
+  const share = await prepare();
+  assert.match(share.description, /后来加入/);
+  share.enable();
+  assert.equal(share.valid(), false);
+  assert.ok(f.manager.snapshot().active?.scene?.available.includes('desktop'));
+  f.member(4, 'new-member', 'joined', 'p2');
+  f.member(5, 'alice', 'left');
+  await delay(70);
+  assert.ok(f.manager.snapshot().active?.scene?.available.includes('desktop'));
+  assert.deepEqual(f.manager.snapshot().active?.scene?.layers.map(layer => layer.source), ['pet']);
+  f.policy.update(f.policy.snapshot().revision, group, 'computer', false);
+  await f.manager.recheck();
+  assert.deepEqual(f.manager.snapshot().active?.scene?.available, ['pet']);
+});
 
 test('语音和视频均未开放时，群邀请不唤醒模型，也不能主动拨号', async t => {
   const f = await setup(t, true, true, false);
@@ -262,6 +317,9 @@ test('视频拨出、桌宠画面编码、模型取景、接收远端视频、�
   await until(() => f.manager.snapshot().active?.phase === 'connected');
   const callRef = f.manager.snapshot().active!.ref;
   const signal = AbortSignal.timeout(15000);
+  assert.equal(f.manager.videoRefFor('alice', Date.now()), callRef);
+  assert.equal(f.manager.videoRefFor('alice', Date.now() - 60000), undefined);
+  assert.equal(f.manager.videoRefFor('other', Date.now()), undefined);
   await assert.rejects(f.manager.tool('wechatagent_scene', { callRef, layers: [{ source: 'camera' }] }, signal));
   await assert.rejects(f.manager.tool('wechatagent_scene', { callRef, layers: [{ source: 'desktop' }] }, signal));
   await f.manager.tool('wechatagent_scene', { callRef, layers: [{ source: 'pet', rect: [0, 0, 0.5, 0.5] }] }, signal);
@@ -279,5 +337,6 @@ test('视频拨出、桌宠画面编码、模型取景、接收远端视频、�
   }
   await f.revoke();
   assert.equal(f.manager.snapshot().active, null);
+  assert.equal(f.manager.videoRefFor('alice', Date.now()), undefined);
   assert.ok(f.commands.includes('call.hangup'));
 });

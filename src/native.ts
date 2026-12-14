@@ -3,6 +3,7 @@ import { createInterface } from 'node:readline';
 import { createHash, randomUUID } from 'node:crypto';
 import WebSocket from 'ws';
 import { NativeCallsClient, type NativeCallSocket } from './vendor/native-calls.ts';
+import type { operationRequest } from './native-ops.ts';
 
 // Cortico filters by senderKey. A thread or conference ID identifies where, not who.
 export function senderKey(account: string, sender: string) {
@@ -43,12 +44,14 @@ export interface Message {
   direction: string;
   body: string | null;
   type: number;
+  link?: { title?: string; description?: string; url?: string };
   appMessageType?: number;
   media?: unknown[];
   serverId: string | null;
   recall?: object;
   mentions?: { state: string; self?: boolean; all?: boolean };
-  summary?: { kind?: string; displayText?: string; title?: string; fromId?: string; targetsSelf?: boolean };
+  summary?: { kind?: string; displayText?: string; title?: string; fromId?: string; targetsSelf?: boolean;
+    scene?: string; status?: string; greeting?: string; recipientId?: string; amountText?: string; memo?: string };
   quote?: { embeddedText?: string; senderName?: string };
 }
 export interface WechatEvent {
@@ -122,21 +125,28 @@ export class NativeClient {
     this.#token = token;
   }
 
-  private async open(path: string, signal: AbortSignal, body?: object, key?: string, stream = false, multipart?: string) {
+  private async open(path: string, signal: AbortSignal, options: {
+    body?: object; key?: string; stream?: boolean; multipart?: string; emptyPost?: boolean; timeout?: number;
+    method?: string; revision?: string;
+  } = {}) {
+    const { body, key, stream, multipart } = options;
+    // Node does not add a body length for DELETE. Several versioned mutations require JSON on DELETE.
+    const payload = Buffer.isBuffer(body) ? body : body === undefined ? undefined : Buffer.from(JSON.stringify(body));
     const response = await new Promise<IncomingMessage>((resolve, reject) => {
       const req = request({
-        hostname: '127.0.0.1', port: this.port, path: '/v1' + path, signal, agent: false,
-        method: body ? 'POST' : 'GET',
+        hostname: '127.0.0.1', port: this.port, path: options.method ? path : '/v1' + path, signal, agent: false,
+        method: options.method ?? (body || options.emptyPost ? 'POST' : 'GET'),
         headers: {
           Authorization: 'Bearer ' + this.#token,
           Accept: stream ? 'text/event-stream' : '*/*',
-          ...(body && { 'Content-Type': multipart ?? 'application/json' }),
+          ...(payload && { 'Content-Type': multipart ?? 'application/json', 'Content-Length': payload.length }),
           ...(key && { 'Idempotency-Key': key }),
+          ...(options.revision && { 'If-Match': options.revision }),
         },
       }, resolve);
       req.on('error', reject);
-      req.setTimeout(stream || multipart ? 45000 : 10000, () => req.destroy(new Error('微信服务连接超时')));
-      req.end(Buffer.isBuffer(body) ? body : body ? JSON.stringify(body) : undefined);
+      req.setTimeout(options.timeout ?? (stream || multipart ? 45000 : 10000), () => req.destroy(new Error('微信服务连接超时')));
+      req.end(payload);
     });
     const status = response.statusCode ?? 0;
     if (status < 200 || status >= 300) {
@@ -153,8 +163,33 @@ export class NativeClient {
 
   async json<T>(path: string, signal: AbortSignal, body?: object, key?: string): Promise<T> {
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(12000)]);
-    const response = await this.open(path, deadline, body, key);
+    const response = await this.open(path, deadline, { body, key });
     return JSON.parse((await bytes(response)).toString('utf8'));
+  }
+
+  async execute(request: ReturnType<typeof operationRequest>, signal: AbortSignal) {
+    const { route, path, body, key, revision } = request;
+    const timeout = path.endsWith('/article') ? 180000 : route.binary ? 90000 : 45000;
+    const response = await this.open(path, AbortSignal.any([signal, AbortSignal.timeout(timeout)]),
+      { method: route.method, body, key, revision, timeout });
+    const mime = response.headers['content-type']?.split(';')[0] ?? 'application/octet-stream';
+    const raw = await bytes(response, route.binary ? MAX_MEDIA : 8 * 1024 * 1024);
+    const meta = { status: response.statusCode, revision: response.headers.etag, requestKey: key };
+    if (route.binary && mime !== 'application/json') return { ...meta, blob: { bytes: raw, mime } };
+    return { ...meta, data: raw.length ? JSON.parse(raw.toString('utf8')) as unknown : null };
+  }
+
+  async packet(account: string, message: string, action: 'inspect' | 'open', signal: AbortSignal) {
+    const path = '/accounts/' + segment(account) + '/messages/' + segment(message) + '/red-packet';
+    const claim = action === 'open';
+    // The native client reconciles the result after opening. Use its full deadline, never repeat a POST.
+    const timeout = claim ? 400000 : 30000;
+    const response = await this.open(path + (claim ? '/open' : ''), AbortSignal.any([signal, AbortSignal.timeout(timeout)]),
+      { emptyPost: claim, timeout });
+    return JSON.parse((await bytes(response, 2 * 1024 * 1024)).toString('utf8')) as {
+      messageId: string; redPacketStatus?: string; outcome?: string; sent?: boolean; refusal?: string;
+      canOpen?: boolean; isSender?: boolean; detail?: { amountCents?: number };
+    };
   }
 
   async qr(path: string, signal: AbortSignal) {
@@ -199,8 +234,7 @@ export class NativeClient {
       name + '"\r\nContent-Type: ' + mime + '\r\n\r\n';
     const body = Buffer.concat([Buffer.from(head), data, Buffer.from('\r\n--' + boundary + '--\r\n')]);
     const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(65000)]);
-    const res = await this.open(prefix + '/uploads', requestSignal, body, undefined, false,
-      'multipart/form-data; boundary=' + boundary);
+    const res = await this.open(prefix + '/uploads', requestSignal, { body, multipart: 'multipart/form-data; boundary=' + boundary });
     const result = JSON.parse((await bytes(res)).toString());
     if (typeof result.id !== 'string' || !result.id || result.byteLength !== data.length ||
         result.sha256 !== createHash('sha256').update(data).digest('hex')) throw new Error('微信上传校验失败。');
@@ -208,7 +242,7 @@ export class NativeClient {
   }
 
   async *events(accountPath: string, cursor: string, signal: AbortSignal) {
-    const response = await this.open(accountPath + '/events/stream?after=' + segment(cursor), signal, undefined, undefined, true);
+    const response = await this.open(accountPath + '/events/stream?after=' + segment(cursor), signal, { stream: true });
     try {
       if (!response.headers['content-type']?.startsWith('text/event-stream')) throw new Error('微信事件流不可用');
       const lines = createInterface({ input: response, crlfDelay: Infinity });

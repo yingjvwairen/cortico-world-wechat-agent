@@ -1,28 +1,57 @@
 import { randomInt, randomUUID, createHash } from 'node:crypto';
 
+type Grant = { id: string; since: number };
 export interface Rule {
   id: string;
   voice: boolean;
   video: boolean;
-  approver: boolean;
+  adminGrant?: Grant;
+  computerSince?: number;
+  paymentGrant?: Grant;
 }
+const names = { voice: '语音通话', video: '视频通话', computer: '电脑操作', payment: '支付', admin: '管理员' };
+type Permission = keyof typeof names;
 interface Change {
   id: string;
   code: string;
   target: string;
+  field: Permission;
+  enabled: boolean;
   created: number;
-  voice: boolean;
-  video: boolean;
-  approver?: boolean;
   expires: number;
+  issuer?: string;
+  localOnly: boolean;
 }
 export interface PolicyState {
-  manager?: { id: string; since: number };
+  version: 2;
+  reviewAdmin?: boolean;
   rules: Rule[];
   pending: Change[];
   revision: string;
 }
 interface Contact { id: string; name: string; kind: string }
+export type Admin = Grant & { grantId: string; name: string; pending: number };
+
+const fresh = (): Grant => ({ since: Date.now(), id: randomUUID() });
+const blank = (id: string): Rule => ({ id, voice: false, video: false });
+
+export function migratePolicy(old: Partial<PolicyState> & { manager?: {id: string; since: number} }, contacts: Contact[]): PolicyState {
+  // The 0.2.6 manager only administered calls. Never turn it into account-wide authority.
+  // An unknown newer format must not be overwritten on a downgrade.
+  if (old.version !== undefined) throw new Error('不支持此权限记录版本，请使用对应的新版微信助手。');
+  const selected = new Set(contacts.map(p => p.id));
+  const rules = (old.rules ?? []).filter(r => selected.has(r.id))
+    .map(({ id, voice, video }) => ({ id, voice: voice === true, video: video === true }));
+  const reviewAdmin = !!old.manager || !!old.rules?.some(r => 'approver' in r && r.approver === true);
+  return { version: 2, rules, pending: [], revision: randomUUID(), reviewAdmin };
+}
+
+export function retainPolicy(state: PolicyState, ids: string[], send: boolean): PolicyState {
+  const rules = state.rules.filter(r => ids.includes(r.id));
+  const removed = state.rules.some(r => r.adminGrant && !ids.includes(r.id));
+  return { version: 2, rules, revision: randomUUID(), reviewAdmin: state.reviewAdmin,
+    pending: send && !removed ? state.pending.filter(p => ids.includes(p.target)) : [] };
+}
 
 function label(peer: Contact) {
   return peer.name.replace(/[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/g, ' ').slice(0, 70);
@@ -37,7 +66,7 @@ function shortId(id: string) {
 }
 
 // Voice engines may return digits in Chinese, as full-width numerals or separated by pauses.
-function approval(text: string) {
+export function approval(text: string) {
   if (text.length > 100) return;
   const match = /^(同意|拒绝|批准|确认)[，, ]*(?:(?:确认码|编号)(?:是)?[，, ]*)?([0-9零〇一幺二两三四五六七八九 ，,、-]+)[。！!.]?$/u
     .exec(text.trim().normalize('NFKC'));
@@ -47,257 +76,215 @@ function approval(text: string) {
   if (/^\d{8}$/.test(digits)) return { code: digits, accept: match[1] !== '拒绝' };
 }
 
-function changeText(peer: Contact, before: Rule, after: Pick<Change, 'voice' | 'video' | 'approver'>) {
-  if (after.approver !== undefined) return '好友「' + label(peer) + '」 · ' +
-    (after.approver ? '加入授权人名单' : '移出授权人名单');
-  const edits = [];
-  if (before.voice !== after.voice) edits.push((after.voice ? '开启' : '关闭') + '语音通话');
-  if (before.video !== after.video) edits.push((after.video ? '开启' : '关闭') + '视频通话');
-  return (peer.kind === 'group' ? '群聊' : '好友') + '「' + label(peer) + '」 · ' + edits.join('、');
+function describe(peer: Contact, field: Permission, enabled: boolean) {
+  const target = '「' + label(peer) + '」';
+  if (field === 'admin') return (enabled ? '设为管理员' : '取消管理员') + ' · ' + target +
+    (enabled ? '（拥有全部权限，含支付和任免管理员）' : '');
+  return (enabled ? '开启' : '关闭') + target + '的' + names[field] +
+    (peer.kind === 'group' && enabled && ['computer', 'payment'].includes(field) ? '（本群所有成员，含新加入者）' : '');
 }
 
-// Only complete, standalone instructions can change settings. The model can propose, never approve.
-function adminCommand(text: string) {
-  if (text.length > 200 || /[\r\n]/.test(text.trim())) return null;
-  const line = text.trim().replace(/^(?:请)?(?:帮我|给我)?\s*/u, '')
-    .replace(/[。！!.]$/u, '').trim();
-  if (/^(?:查[看询]|看看|列出)?(?:当前的?)?(?:微信)?授权人(?:名单|列表|有哪些|都有谁|是谁)[？?]?$/u.test(line)) {
-    return { action: 'list' } as const;
-  }
-  if (/[？?]/.test(line) || /^(?:不要|不能|别|不同意|不要再|不必|如果|假如|比如|要是)/u.test(line)) return null;
-  const toggle = /^(开启|打开|关闭|停用)\s*(.+?)的(语音|视频)通话(?:权限|开关)?$/u.exec(line);
-  if (toggle) return { action: 'toggle', target: toggle[2].trim(), field: toggle[3] === '语音' ? 'voice' : 'video',
-    enabled: ['开启', '打开'].includes(toggle[1]) } as const;
-  const add = /^(?:把|将)?(.+?)(?:设为|设成|设置为|添加为|加入|加到|添加到|加为)(?:微信)?授权人(?:名单|列表)?(?:里|中)?$/u.exec(line)
-    ?? /^(?:添加|增加|新增)授权人\s*(.+)$/u.exec(line);
-  const remove = /^(?:把|将)?(.+?)从(?:微信)?授权人(?:名单|列表)?(?:里|中)?(?:移除|删除|移出|去掉)$/u.exec(line)
-    ?? /^(?:取消|撤销)(.+?)的授权人(?:身份|资格|权限)$/u.exec(line)
-    ?? /^(?:删除|移除|取消|撤销)授权人\s*(.+)$/u.exec(line);
-  const target = (add?.[1] ?? remove?.[1])?.trim();
-  if (!target || /[\r\n？?]/.test(target)) return null;
-  return { action: 'change', target, enabled: !!add } as const;
-}
-
-// Identity comes from WeChat, never the name a speaker uses or the words in a transcript.
 export class CallPolicy {
   constructor(private readonly contacts: () => Contact[], private readonly read: () => PolicyState,
-    private readonly store: (next: PolicyState) => void, private readonly botName = '') {}
+    private readonly store: (next: PolicyState) => void) {}
 
   private current() {
     const state = this.read();
     return { ...state, pending: state.pending.filter(p => p.expires > Date.now()) };
   }
+  private rule(id: string) { return this.read().rules.find(r => r.id === id) ?? blank(id); }
+  private commit(state: PolicyState) { this.store({ ...state, revision: randomUUID() }); }
+  private direct(id: string) { return this.contacts().find(p => p.kind === 'direct' && p.id === id); }
+  private known(peer: Contact) { return this.contacts().some(p => p.kind === peer.kind && p.id === peer.id); }
+  private adminGrant(id: string) { return this.direct(id) ? this.rule(id).adminGrant : undefined; }
 
   peers() {
-    const { rules } = this.read();
-    return this.contacts().map(peer => ({
-      name: peer.name, kind: peer.kind, ...this.rule(peer.id, rules),
-    }));
-  }
-
-  private rule(id: string, rules = this.read().rules) {
-    return rules.find(r => r.id === id) ?? { id, voice: false, video: false, approver: false };
+    return this.contacts().map(peer => {
+      const rule = this.rule(peer.id);
+      const admin = peer.kind === 'direct' && !!rule.adminGrant;
+      const computer = admin || !!rule.computerSince;
+      return { ...peer, admin, voice: admin || rule.voice, video: admin || rule.video,
+        computer, payment: admin || (computer && !!rule.paymentGrant) };
+    });
   }
 
   snapshot() {
-    const { pending, revision } = this.current();
-    return { revision, managerId: this.read().manager?.id ?? '', pendingChanges: pending.flatMap(p => {
+    const { pending, revision, reviewAdmin } = this.current();
+    return { revision, reviewAdmin: !!reviewAdmin, adminCount: this.peers().filter(p => p.admin).length, pendingChanges: pending.flatMap(p => {
       const peer = this.contacts().find(c => c.id === p.target);
-      return peer ? [{ id: p.id, text: changeText(peer, this.rule(p.target), p), target: peer.id, expires: p.expires }] : [];
+      return peer ? [{ id: p.id, text: describe(peer, p.field, p.enabled), target: peer.id, expires: p.expires }] : [];
     }) };
   }
 
-  private commit(state: PolicyState) {
-    this.store({ ...state, revision: randomUUID() });
+  private validate(peer: Contact, field: Permission, enabled: boolean) {
+    if (field === 'admin' && peer.kind !== 'direct') return '只有已接入的好友可以成为管理员。';
+    if (field !== 'admin' && this.adminGrant(peer.id)) return '管理员自动拥有全部权限，请先关闭其管理员开关。';
+    if (field === 'payment' && enabled && !this.rule(peer.id).computerSince) return '请先为这个聊天开启电脑操作。';
   }
 
-  setManager(revision: unknown, id: unknown) {
+  update(revision: unknown, id: unknown, key: unknown, enabled: unknown) {
     const state = this.current();
-    if (revision !== state.revision) throw new Error('名单已变化，请刷新后重试。');
-    if (id !== '' && (typeof id !== 'string' ||
-        !this.peers().some(p => p.kind === 'direct' && p.id === id && p.approver))) {
-      throw new Error('请选择一位已授权的好友。');
-    }
-    this.commit({ ...state, manager: id ? { id, since: Date.now() } : undefined,
-      pending: state.pending.filter(p => p.approver === undefined) });
+    const peer = this.contacts().find(p => p.id === id);
+    if (state.revision !== revision || !peer || typeof enabled !== 'boolean' ||
+        typeof key !== 'string' || !Object.hasOwn(names, key)) throw new Error('设置已变化，请刷新后重试。');
+    const field = key as Permission;
+    const err = this.validate(peer, field, enabled);
+    if (err) throw new Error(err);
+    const next = { ...this.rule(peer.id) };
+    const revoked = field === 'admin' && !enabled ? next.adminGrant?.id : undefined;
+    if (field === 'admin') {
+      if (enabled) next.adminGrant ??= fresh();
+      else delete next.adminGrant;
+    } else if (field === 'computer') {
+      if (enabled) next.computerSince ??= Date.now();
+      else { delete next.computerSince; delete next.paymentGrant; }
+    } else if (field === 'payment') {
+      if (enabled) next.paymentGrant ??= fresh();
+      else delete next.paymentGrant;
+    } else next[field] = enabled;
+    const rules = [...state.rules.filter(r => r.id !== id), next];
+    this.commit({ ...state, rules, reviewAdmin: field === 'admin' && enabled ? false : state.reviewAdmin,
+      pending: state.pending.filter(p =>
+      !(revoked && (p.issuer === revoked || !rules.some(r => r.adminGrant))) &&
+      !(p.target === id && (field === 'admin' || p.field === field || (field === 'computer' && p.field === 'payment')))) });
   }
 
-  identify(peer: Contact, sender: string | null) {
-    const manager = this.read().manager;
-    if (!manager || !sender || manager.id !== sender || !this.rule(sender).approver ||
-        (peer.kind !== 'group' && (peer.kind !== 'direct' || peer.id !== sender))) return;
-    const contacts = this.contacts();
-    if (!contacts.some(c => c.kind === peer.kind && c.id === peer.id)) return;
-    const contact = contacts.find(c => c.kind === 'direct' && c.id === sender);
-    if (contact) return { ...manager, name: label(contact), pending: this.current().pending.length };
+  groupAccess(peer: Contact) {
+    return peer.kind === 'group' && this.known(peer) ? this.rule(peer.id).computerSince : undefined;
+  }
+
+  computerFor(peer: Contact, sender: string, started: number) {
+    if (!sender || !this.known(peer) || sender.endsWith('@chatroom') ||
+        (peer.kind === 'group' ? sender === peer.id : peer.kind !== 'direct' || peer.id !== sender)) return;
+    const admin = this.adminGrant(sender);
+    const individual = this.direct(sender) ? this.rule(sender).computerSince : undefined;
+    const since = admin?.since ?? individual ?? this.groupAccess(peer);
+    if (!since || !Number.isFinite(started) || started < since || started > Date.now() + 60000 || Date.now() - started > 600000) return;
+    return { role: admin ? '管理员' : individual ? '获电脑授权的好友' : '获电脑授权的群成员', since, grantId: admin?.id };
+  }
+
+  paymentFor(peer: Contact, sender: string, started: number) {
+    const permission = this.computerFor(peer, sender, started);
+    if (!permission) return;
+    if (permission.grantId) return permission.grantId;
+    const { paymentGrant, computerSince } = this.rule(peer.id);
+    if (computerSince && paymentGrant && paymentGrant.since >= computerSince && started >= paymentGrant.since) return paymentGrant.id;
+  }
+
+  identify(peer: Contact, sender: string | null): Admin | undefined {
+    if (!sender || !this.known(peer) ||
+        (peer.kind === 'group' ? sender === peer.id : peer.kind !== 'direct' || sender !== peer.id)) return;
+    const contact = this.direct(sender);
+    const grant = this.adminGrant(sender);
+    if (contact && grant) return { id: sender, grantId: grant.id, since: grant.since,
+      name: label(contact), pending: this.current().pending.length };
   }
 
   managerFor(peer: Contact, sender: string | null, sentAt: string | null) {
     const manager = this.identify(peer, sender);
-    const timestamp = Date.parse(sentAt || '');
-    if (!manager || !Number.isFinite(timestamp) ||
-        timestamp + 1000 < manager.since || timestamp > Date.now() + 60000 ||
-        Date.now() - timestamp > 600000) return undefined;
-    return manager;
+    const time = Date.parse(sentAt || '');
+    if (manager && Number.isFinite(time) && time >= manager.since && time <= Date.now() + 60000 &&
+        Date.now() - time <= 600000) return manager;
   }
 
-  private directTargets(value: string) {
-    return this.contacts().filter(p => p.kind === 'direct' && (p.name === value || shortId(p.id) === value));
-  }
-
-  private manage(text: string) {
-    const decision = /^(同意|拒绝|批准|确认)[，, ]*(.+)$/u.exec(text.trim());
-    const command = adminCommand(decision?.[2] ?? text);
-    if (!command) return null;
-    const state = this.current();
-    if (command.action === 'list') {
-      const names = this.peers().filter(p => p.approver && p.kind === 'direct')
-        .map(p => label(p) + (p.id === state.manager?.id ? '（管理员）' : ''));
-      return '当前授权人：' + names.join('、');
-    }
-    const targets = command.action === 'toggle'
-      ? this.contacts().filter(p => p.name === command.target || shortId(p.id) === command.target)
-      : this.directTargets(command.target);
-    if (!targets.length) return null;
-    if (targets.length > 1) return '找到多个同名聊天。请核对微信账号后用对应编号替换姓名：\n' +
-      targets.map(p => p.id + ' · ' + shortId(p.id)).join('\n');
-    const target = targets[0];
-    if (decision?.[1] === '拒绝') {
-      const pending = state.pending.find(p => p.target === target.id && (command.action === 'toggle'
-        ? p.approver === undefined && p[command.field] === command.enabled &&
-          p[command.field] !== this.rule(target.id)[command.field]
-        : p.approver === command.enabled));
-      return pending ? this.decide(pending.id, false) : '没有匹配的待确认申请，未更改设置。';
-    }
-    if (command.action === 'toggle') {
-      this.update(state.revision, target.id, command.field, command.enabled);
-      return '已' + (command.enabled ? '开启' : '关闭') + '「' + label(target) + '」的' +
-        (command.field === 'voice' ? '语音' : '视频') + '通话。';
-    }
-    if (target.id === state.manager?.id) return '管理员账号请在本机通话页修改。';
-    if (this.rule(target.id).approver === command.enabled) {
-      if (state.pending.some(p => p.target === target.id && p.approver !== undefined)) {
-        this.commit({ ...state, pending: state.pending.filter(p => p.target !== target.id) });
-      }
-      return label(target) + (command.enabled ? '已经是授权人。' : '目前不在授权人名单中。');
-    }
-    this.update(state.revision, target.id, 'approver', command.enabled);
-    return '已将「' + label(target) + '」' + (command.enabled ? '加入授权人名单。' : '移出授权人名单。');
-  }
-
-  update(revision: unknown, id: unknown, field: unknown, enabled: unknown) {
-    const state = this.current();
-    const peer = this.contacts().find(p => p.id === id);
-    if (revision !== state.revision || !peer || typeof enabled !== 'boolean' ||
-        (field !== 'voice' && field !== 'video' && field !== 'approver')) throw new Error('设置已变化，请刷新后重试。');
-    if (field === 'approver' && peer.kind !== 'direct') throw new Error('只能将已接入的好友设为授权人。');
-    const next = { ...this.rule(peer.id), [field]: enabled };
-    const revoked = field === 'approver' && !enabled;
-    this.commit({
-      ...state, rules: [...state.rules.filter(r => r.id !== id), next],
-      manager: revoked && state.manager?.id === id ? undefined : state.manager,
-      // Retire requests affected by the change. Independent codes must keep their original meaning.
-      pending: state.pending.filter(p => {
-        if (p.approver !== undefined) return field !== 'approver' || (p.target !== id && !(revoked && state.manager?.id === id));
-        return !revoked && (field === 'approver' || p.target !== id);
-      }),
-    });
-  }
-
-  propose(args: Record<string, unknown>, managerMessage?: { id: string; since: number }) {
-    const roster = args.approver !== undefined;
-    const keys = roster ? ['chat', 'approver'] : ['chat', 'voice', 'video'];
-    if (Object.keys(args).some(key => !keys.includes(key))) throw new Error('请一次只申请一种设置。');
-    const state = this.current();
-    if (roster && (!managerMessage || managerMessage.id !== state.manager?.id ||
-        managerMessage.since !== state.manager.since || typeof args.approver !== 'boolean')) {
-      throw new Error('需要核验管理员账号发来的原始消息或通话发言。');
-    }
+  private targets(name: string, origin?: Contact, sender?: string) {
     const contacts = this.contacts();
-    if (!Object.keys(args).length) {
-      return { info: JSON.stringify(this.peers().map(p => ({
-        聊天编号: shortId(p.id), 名称: label(p), 类型: p.kind, 语音: p.voice, 视频: p.video,
-      }))) };
+    if (origin && ['本群', '这个群', '当前群聊'].includes(name)) return origin.kind === 'group' ? [origin] : [];
+    if (origin && ['我', '我自己'].includes(name)) return contacts.filter(p => p.kind === 'direct' && p.id === sender);
+    return contacts.filter(p => p.name === name || shortId(p.id) === name);
+  }
+
+  fromChat(peer: Contact, sender: string | null, text: string, sentAt: string | null, _spoken = false) {
+    const actor = this.managerFor(peer, sender, sentAt);
+    if (!actor) return null;
+    // Only a literal challenge response belongs to the transport. Normal speech goes to the model.
+    const answer = approval(text);
+    if (!answer) return null;
+    const p = this.current().pending.find(p => p.code === answer.code);
+    if (!p || p.localOnly || Date.parse(sentAt!) + 1000 < p.created) return '申请已处理、无效或已过期。';
+    return this.decide(p.id, answer.accept);
+  }
+
+  manage(actor: Admin, origin: Contact, mode: unknown, args: Record<string, unknown>) {
+    const state = this.current();
+    if (!this.known(origin) || this.adminGrant(actor.id)?.id !== actor.grantId) throw new Error('管理员身份已变化。');
+    if (mode === 'list') {
+      if (Object.keys(args).some(k => k !== 'filter') ||
+          (args.filter !== undefined && (typeof args.filter !== 'string' || !Object.hasOwn(names, args.filter)))) {
+        throw new Error('请指定有效的权限类型。');
+      }
+      const field = args.filter as Permission | undefined;
+      const peers = this.peers().filter(p => !field || p[field]);
+      return (field ? names[field] + '名单' : '聊天权限') + '：\n' + (peers.map(p => {
+        const permissions = (Object.keys(names) as Permission[]).filter(k => p[k]).map(k => names[k]);
+        return label(p) + (p.kind === 'group' ? '（全群）' : '') +
+          (!field ? ' · ' + (permissions.join('、') || '均关闭') : '');
+      }).join('\n') || '暂无');
     }
-    const targets = roster ? this.directTargets(String(args.chat))
-      : contacts.filter(p => p.name === args.chat || shortId(p.id) === args.chat);
+    if (mode !== 'apply' && mode !== 'reject') throw new Error('仅支持明确变更或拒绝申请。');
+    const fields = Object.keys(args).filter(k => k !== 'chat');
+    const field = fields[0] as Permission;
+    if (fields.length !== 1 || !Object.hasOwn(names, field) || typeof args.chat !== 'string' ||
+        typeof args[field] !== 'boolean') throw new Error('请指定一个聊天和一个权限开关。');
+    const enabled = args[field] as boolean;
+    const peers = this.targets(args.chat, origin, actor.id);
+    if (!peers.length) return '未找到已接入的聊天，未修改权限。';
+    if (peers.length > 1) return '找到多个同名聊天。请核对账号后用编号区分：\n' +
+      peers.map(p => label(p) + ' · ' + p.id + ' · ' + shortId(p.id)).join('\n');
+    const dest = peers[0];
+    if (mode === 'reject') {
+      const proposal = state.pending.find(p => !p.localOnly && p.target === dest.id && p.field === field && p.enabled === enabled);
+      return proposal ? this.decide(proposal.id, false) : '没有匹配的待确认申请，未更改设置。';
+    }
+    const error = this.validate(dest, field, enabled);
+    if (error) return error;
+    this.update(state.revision, dest.id, field, enabled);
+    return '已' + describe(dest, field, enabled) + '。';
+  }
+
+  propose(args: Record<string, unknown>, actor?: {id: string; grantId: string}) {
+    const peers = this.peers();
+    if (!Object.keys(args).length) return { info: JSON.stringify(peers.map(p => ({
+      聊天编号: shortId(p.id), 名称: label(p), 类型: p.kind, 语音: p.voice, 视频: p.video,
+    }))) };
+    const keys = Object.keys(args).filter(k => k !== 'chat');
+    if (keys.length !== 1 || !Object.hasOwn(names, keys[0])) throw new Error('请一次申请一个开关。');
+    const field = keys[0] as Permission;
+    const enabled = args[field];
+    if (typeof enabled !== 'boolean') throw new Error('请明确开启或关闭。');
+    if (actor && this.adminGrant(actor.id)?.id !== actor.grantId) throw new Error('管理员身份已变化。');
+    const targets = this.targets(String(args.chat));
     if (targets.length !== 1) throw new Error('请选择唯一的已接入聊天编号。');
     const peer = targets[0];
-    const before = this.rule(peer.id);
-    if (roster && peer.id === state.manager?.id) throw new Error('管理员账号请在本机通话页修改。');
-    const voice = args.voice === undefined ? before.voice : args.voice;
-    const video = args.video === undefined ? before.video : args.video;
-    if (typeof voice !== 'boolean' || typeof video !== 'boolean') throw new Error('请明确开启或关闭。');
-    if (roster ? before.approver === args.approver : before.voice === voice && before.video === video) {
-      return { info: '当前设置已经符合要求。' };
-    }
-    if (state.pending.some(p => p.target === peer.id)) return { info: '这个聊天已有申请等待授权。' };
+    const error = this.validate(peer, field, enabled);
+    if (error) throw new Error(error);
+    if (peers.find(p => p.id === peer.id)?.[field] === enabled) return { info: '当前设置已经符合要求。' };
+    const state = this.current();
+    if (state.pending.some(p => p.target === peer.id && p.field === field)) return { info: '该开关已经在等待确认。' };
     if (state.pending.length >= 5) throw new Error('请先处理待审批的申请。');
     let challenge = code();
     while (state.pending.some(p => p.code === challenge)) challenge = code();
+    const localOnly = !actor && field !== 'voice' && field !== 'video';
     const created = Date.now();
-    const request = { id: randomUUID(), target: peer.id, voice, video, code: challenge, created, expires: created + 600000,
-      ...(roster && { approver: args.approver as boolean }) };
-    const approvers = this.peers().filter(p => p.kind === 'direct' && p.approver &&
-      (!roster || p.id === state.manager?.id));
+    const request: Change = { target: peer.id, field, enabled, id: randomUUID(), code: challenge, created,
+      expires: created + 600000, issuer: actor?.grantId, localOnly };
     this.commit({ ...state, pending: [...state.pending, request] });
-    const summary = changeText(peer, before, request);
-    return {
-      info: '已申请' + summary + '，等待授权，尚未生效。',
-      requestId: request.id, approvers,
-      message: [roster ? '请确认授权人名单变更' : '微信助手申请修改通话权限', summary, '聊天 ID：' + peer.id,
-        '申请有效期 10 分钟。可私聊回复「同意 ' + challenge + '」或「拒绝 ' + challenge + '」。',
-        '管理员也可直接说清对象和操作，或在已接入的群聊和通话中使用确认码。'].join('\n'),
-    };
-  }
-
-  fromChat(peer: Contact, sender: string | null, text: string, sentAt: string | null, spoken = false) {
-    const manager = this.managerFor(peer, sender, sentAt);
-    if (manager) {
-      const line = text.trim();
-      const name = this.botName.trim();
-      if (name) {
-        for (const prefix of ['@' + name, name]) {
-          if (line.startsWith(prefix)) {
-            const tail = line.slice(prefix.length);
-            if (/^[，,、\s]/u.test(tail)) text = tail.replace(/^[，,、\s]+/u, '');
-            break;
-          }
-        }
-      }
-      const direct = this.manage(text);
-      if (direct) return direct;
-    }
-    // A code selects a proposal. It never authenticates the speaker.
-    if (!manager && (spoken || peer.kind !== 'direct' || sender !== peer.id || !this.rule(peer.id).approver)) return null;
-    const match = approval(text);
-    if (!match) return null;
-    const request = this.current().pending.find(p => p.code === match.code);
-    if (request?.approver !== undefined && !manager) {
-      return '只有管理员账号可以确认授权人变更。';
-    }
-    const timestamp = Date.parse(sentAt || '');
-    if (!request || !Number.isFinite(timestamp) || timestamp > Date.now() + 60000 ||
-        timestamp + 1000 < request.created || timestamp >= request.expires) {
-      return '这条申请已处理、无效或已过期。';
-    }
-    return this.decide(request.id, match.accept);
+    const approvers = peers.filter(p => !localOnly && p.admin && (!actor || actor.id === p.id));
+    const summary = describe(peer, field, enabled);
+    return { requestId: request.id, approvers, info: '已申请' + summary +
+      (approvers.length ? '，等待管理员确认，尚未生效。' : '，请在本机通话页确认，尚未生效。'),
+      message: ['微信助手权限申请', summary, '聊天 ID：' + peer.id,
+        '10 分钟内回复「同意 ' + challenge + '」或「拒绝 ' + challenge + '」。'].join('\n') };
   }
 
   decide(id: unknown, approve: unknown) {
     const state = this.current();
     const request = state.pending.find(p => p.id === id);
     const peer = this.contacts().find(p => p.id === request?.target);
-    if (!peer || !request || typeof approve !== 'boolean') throw new Error('申请已失效，请刷新。');
-    const before = this.rule(peer.id);
-    if (request.approver !== undefined && approve) {
-      if (peer.id === state.manager?.id) throw new Error('请在本机修改管理员账号。');
-      this.update(state.revision, peer.id, 'approver', request.approver);
-      return '已批准并生效：' + changeText(peer, before, request);
-    }
-    const updated = { ...before, voice: request.voice, video: request.video };
-    const rules = approve ? [...state.rules.filter(r => r.id !== peer.id), updated] : state.rules;
-    this.commit({ ...state, rules, pending: state.pending.filter(p => p.id !== id) });
-    return (approve ? '已批准并生效：' : '已拒绝：') + changeText(peer, before, request);
+    if (!peer || !request || typeof approve !== 'boolean' ||
+        (request.issuer && !state.rules.some(r => r.adminGrant?.id === request.issuer))) throw new Error('申请已失效，请刷新。');
+    if (approve) this.update(state.revision, peer.id, request.field, request.enabled);
+    else this.commit({ ...state, pending: state.pending.filter(p => p.id !== id) });
+    return (approve ? '已批准并生效：' : '已拒绝：') + describe(peer, request.field, request.enabled);
   }
 }

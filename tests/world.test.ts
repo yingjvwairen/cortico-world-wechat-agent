@@ -23,52 +23,52 @@ test('通话自主参与仅授予指定的已接入对象，重启后保留，�
   assert.deepEqual(current.filter(p => p.voice || p.video).map(p => p.id), ['alice']);
 });
 
-test('模型只能提出申请，私聊授权人、一次性确认和群权限均按真实身份核验', async t => {
+test('模型只能提出申请，私聊管理员、一次性确认和群权限均按真实身份核验', async t => {
   const f = await fixture(t);
   const { binding } = await f.grant(['alice', 'room@chatroom', 'other']);
   const calls = (method: string, ...args: unknown[]) =>
     f.world.webUi().invoke!('calls', method, args) as Promise<Record<string, any>>;
   const revision = (await calls('state')).revision;
-  await assert.rejects(calls('policy', binding, revision, 'room@chatroom', 'approver', true));
-  await calls('policy', binding, revision, 'alice', 'approver', true);
-  await assert.rejects(f.tool('call_settings', { chat: '读书会', approver: true }));
+  await assert.rejects(calls('policy', binding, revision, 'room@chatroom', 'admin', true));
+  await calls('policy', binding, revision, 'alice', 'admin', true);
+  await assert.rejects(f.tool('call_settings', { chat: '读书会', admin: true }));
   await assert.rejects(f.tool('call_settings', { chat: '青禾', video: true }));
   const result = await f.tool('call_settings', { chat: '读书会', video: true });
-  assert.match(String(result), /等待授权/);
+  assert.match(String(result), /等待管理员/);
   assert.equal(f.sent[0].body.threadId, 'alice');
   const code = /同意 (\d{8})/.exec(String(f.sent[0].body.text))![1];
   assert.ok(!String(result).includes(code));
   const approve = { body: '同意 ' + code };
-  f.incoming('group', 'room@chatroom', { ...approve, senderId: 'alice' });
+  f.incoming('group', 'room@chatroom', { ...approve, senderId: 'member' });
   f.incoming('same-name', 'other', approve);
   f.incoming('quoted', 'alice', { ...approve, quote: { embeddedText: '同意' } });
   f.incoming('forged', 'alice', { ...approve, senderId: 'other' });
   await until(() => f.received.length === 4);
   assert.equal((await calls('state')).peers[1].video, false);
   f.incoming('stale', 'alice', { ...approve, createdAt: '2000-01-01T00:00:00Z' });
-  await until(() => f.sent.length === 2);
+  await until(() => f.received.length === 5);
   assert.equal((await calls('state')).peers[1].video, false);
   f.incoming('genuine', 'alice', approve);
-  await until(() => f.sent.length === 3);
+  await until(() => f.sent.length === 2);
   const updated = await calls('state');
   assert.equal(updated.peers[1].voice, false);
   assert.equal(updated.peers[1].video, true);
   assert.equal(updated.pendingChanges.length, 0);
   f.incoming('replay', 'alice', approve);
-  await until(() => f.sent.length === 4);
-  assert.match(String(f.sent[3].body.text), /已处理/);
-  assert.equal(f.received.length, 4);
+  await until(() => f.sent.length === 3);
+  assert.match(String(f.sent[2].body.text), /已处理/);
+  assert.equal(f.received.length, 5);
 });
 
-test('撤销微信授权人同步取消进行中的申请，仍可由本机独立处理', async t => {
+test('撤销微信管理员同步取消进行中的申请，仍可由本机独立处理', async t => {
   const f = await fixture(t);
-  const { binding } = await f.grant(['alice']);
+  const { binding } = await f.grant(['alice','room@chatroom']);
   const calls = (method: string, ...args: unknown[]) =>
     f.world.webUi().invoke!('calls', method, args) as Promise<Record<string, any>>;
-  await calls('policy', binding, (await calls('state')).revision, 'alice', 'approver', true);
-  await f.tool('call_settings', { chat: '青禾', voice: true });
+  await calls('policy', binding, (await calls('state')).revision, 'alice', 'admin', true);
+  await f.tool('call_settings', { chat: '读书会', voice: true });
   const before = await calls('state');
-  const reset = await calls('policy', binding, before.revision, 'alice', 'approver', false);
+  const reset = await calls('policy', binding, before.revision, 'alice', 'admin', false);
   assert.equal(reset.pendingChanges.length, 0);
   await assert.rejects(calls('decision', binding, before.pendingChanges[0].id, true));
   await f.tool('call_settings', { chat: '青禾', voice: true });

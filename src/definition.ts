@@ -11,6 +11,7 @@ export const WECHATAGENT: WorldDefinition<WechatAgentConfigSection> = {
     tools: WECHATAGENT_TOOL_DECLS,
     events: [
       { type: 'wechatagent.call', description: '微信来电、通话接通、实时语音和视频画面' },
+      { type: 'wechatagent.confirmation', description: '本人确认本次具体操作，使用核验编号读取范围', trigger: 'flush' },
       { type: 'wechatagent.message', description: '已选好友或群聊发来的新消息', trigger: 'debounce' },
       { type: 'wechatagent.notice', description: '拍一拍、入群等微信通知', trigger: 'debounce' },
       { type: 'wechatagent.recall', description: '消息撤回提醒', trigger: 'debounce' },

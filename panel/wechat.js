@@ -513,8 +513,11 @@ function mountCalls(ctx) {
         };
         panorama.append(element('strong', '', '正在展示 · ' + names), toggle);
         const permits = element('div', 'wca-buttons');
-        permits.append(control(desktop ? '停止共享桌面' : '允许共享桌面', 'allow', [a.ref, !desktop, a.camera]));
+        if (a.canShare !== false || desktop) {
+          permits.append(control(desktop ? '停止共享桌面' : '允许共享桌面', 'allow', [a.ref, !desktop, a.camera]));
+        }
         if (a.camera) permits.append(control('停用摄像头', 'allow', [a.ref, desktop, '']));
+        else if (a.canShare === false) permits.append(element('p', 'wca-detail', '此好友或群聊未获电脑操作权限，不能共享桌面和摄像头。'));
         else if (availableCameras.length) {
           const devices = element('select', 'wca-search');
           devices.setAttribute('aria-label', '摄像头设备');
@@ -526,7 +529,7 @@ function mountCalls(ctx) {
           if (sourceNames[source]) show.append(control('展示' + sourceNames[source], 'show', [a.ref, source]));
         }
         sharing.append(panorama, permits, show);
-        note.textContent = '桌宠可在已允许的来源中自主取景、裁剪和叠加。挂断后自动收回授权。';
+        note.textContent = '获电脑授权的在场好友可确认自己请求的画面。随时可在这里停止共享，挂断后自动收回。';
       }
     }
     policy.hidden = false;
@@ -539,10 +542,12 @@ function mountCalls(ctx) {
         element('small', 'wca-detail', request.target + ' · ' + new Date(request.expires).toLocaleTimeString() + ' 前有效'), buttons);
       policy.append(row);
     }
-    policy.append(element('strong', '', '通话权限'),
-      element('p', 'wca-detail', '开启后，桌宠可自己决定是否接听或加入。更改立即生效。'));
-    const peers = element('div', 'wca-list');
-    const columns = [['voice', '语音'], ['video', '视频'], ['approver', '授权人']];
+    policy.append(element('strong', '', '通话与权限'),
+      element('p', 'wca-detail', '开启语音或视频后，桌宠可自行决定是否接听。'));
+    if (s.reviewAdmin) policy.append(element('p', 'wca-detail wca-warning',
+      '已保留原有通话开关。新版管理员权限更大，旧名单未自动沿用。如需远程管理，请在下方重新选择可信好友。'));
+    const peers = element('div', 'wca-list wca-permission-list');
+    const columns = [['voice', '语音'], ['video', '视频'], ['computer', '电脑操作'], ['payment', '支付'], ['admin', '管理员']];
     const header = element('div', 'wca-permissions wca-detail');
     header.append(element('span', '', '聊天'), ...columns.map(([, label]) => element('span', '', label)));
     peers.append(header);
@@ -552,30 +557,32 @@ function mountCalls(ctx) {
       names.append(element('strong', '', peer.name), element('small', '', peer.id));
       row.append(names);
       for (const [field, label] of columns) {
-        if (field === 'approver' && peer.kind === 'group') {
+        if (field === 'admin' && peer.kind === 'group') {
           row.append(element('span', 'wca-detail', '—'));
           continue;
         }
         const input = document.createElement('input');
         input.type = 'checkbox';
         input.checked = Boolean(peer[field]);
+        if (field !== 'admin' && peer.admin) {
+          input.disabled = true;
+          input.title = '管理员自动拥有，关闭管理员开关可恢复单独设置';
+        } else if (field === 'admin') {
+          input.disabled = typeof peer.admin !== 'boolean';
+          input.title = '全部权限，含付款和任免其他管理员';
+        } else if (field === 'payment') {
+          input.disabled = !peer.computer;
+          input.title = !peer.computer ? '请先开启电脑操作' : '仅按明确指令核验单笔付款';
+        }
         input.setAttribute('aria-label', peer.name + ' · ' + label);
         input.onchange = () => void run('policy', [s.binding, s.revision, peer.id, field, input.checked]);
         row.append(input);
       }
       peers.append(row);
     }
-    const manager = element('select', 'wca-search');
-    manager.setAttribute('aria-label', '管理员账号');
-    manager.add(new Option('仅在本机管理', ''));
-    for (const peer of s.peers.filter(p => p.kind === 'direct' && p.approver)) {
-      manager.add(new Option(peer.name + ' · ' + peer.id, peer.id));
-    }
-    manager.value = s.managerId || '';
-    manager.onchange = () => void run('manager', [s.binding, s.revision, manager.value]);
-    policy.append(peers, element('p', 'wca-detail', '授权人可以在微信私聊审批语音和视频通话开关。'),
-      element('strong', '', '管理员账号'), manager,
-      element('p', 'wca-detail', '管理员可在私聊、群聊或通话中说清对象和操作，直接增删授权人。需要区分申请时可用确认码，结果只发管理员私聊。'));
+    policy.append(peers,
+      element('p', 'wca-detail', '管理员可管理整个微信账号，含查看其他聊天、收退转账、操作电脑、支付和任免管理员。仅限可信好友。'),
+      element('p', 'wca-detail', '群权限只在本群生效，适用于所有成员。关闭电脑操作会同时关闭支付。'));
   }
   async function getPreview() {
     if (!showPreview || !current?.active?.scene || busy || ctx.signal.aborted) return;

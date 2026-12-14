@@ -1,3 +1,4 @@
+import assert from 'node:assert/strict';
 import { createServer, type ServerResponse } from 'node:http';
 import { createHash } from 'node:crypto';
 import type { AddressInfo } from 'node:net';
@@ -6,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { TestContext } from 'node:test';
-import type { ToolCallContext, WorldHost, BlobRef } from 'cortico/core/types.ts';
+import type { ToolCallContext, WorldHost, EventEnvelope } from 'cortico/core/types.ts';
 import { NativeClient, type Account, type Message, type WechatEvent } from '../src/native.ts';
 import type { WorldContext } from 'cortico/world.ts';
 import type { WechatAgentConfigSection } from '../src/config.ts';
@@ -31,10 +32,15 @@ export async function fixture(t: TestContext, online = true) {
     { accountId: 'test', id: 'service', displayName: '服务通知', kind: 'system' },
   ];
   const messages = new Map<string, Message>();
+  const pages = new Map<string, { thread: string; search: string; ids: string[] }>();
   const attachments = new Map<string, { kind: string; mime: string; data: Buffer; invalid?: boolean }>();
   const uploads: Buffer[] = [];
   const blobs = new Map<string, { bytes: Buffer; mime: string }>();
   const sent: Array<{ key: string; body: Record<string, unknown> }> = [];
+  const packets = {
+    requests: [] as Array<{ method: string; id: string }>,
+    outcome: 'done', lose: false, mismatch: false,
+  };
   const receipts = new Map<string, object>();
   const streams = new Set<ServerResponse>();
   const events: WechatEvent[] = [];
@@ -117,11 +123,39 @@ export async function fixture(t: TestContext, online = true) {
       res.writeHead(200, { 'Content-Type': media.mime });
       return res.end(media.data);
     }
+    if (path.startsWith('messages/') && path.includes('/red-packet')) {
+      const id = path.split('/')[1];
+      packets.requests.push({ method: req.method!, id });
+      const messageId = packets.mismatch ? 'other' : id;
+      if (path.endsWith('/open') && req.method === 'POST') {
+        if (packets.lose) return res.destroy();
+        return json({ messageId, sent: true, outcome: packets.outcome,
+          detail: { amountCents: 123, records: [{ username: 'hidden-name' }] } });
+      }
+      if (path.endsWith('/red-packet') && req.method === 'GET') {
+        return json({ messageId, redPacketStatus: 'unopened', canOpen: true, isSender: false, senderName: 'hidden-name' });
+      }
+      return json({}, 400);
+    }
     if (path.startsWith('messages/')) {
       const row = messages.get(path.slice(9));
       return row ? json(row) : json({}, 404);
     }
-    if (path.startsWith('threads/')) return json({ items: [...messages.values()] });
+    if (path.startsWith('threads/') && path.endsWith('/messages')) {
+      const thread = path.split('/')[1];
+      const search = url.searchParams.get('search') ?? '';
+      const limit = Number(url.searchParams.get('limit') ?? 50);
+      const cursor = url.searchParams.get('cursor');
+      const prior = cursor && pages.get(cursor);
+      if (cursor && (!prior || prior.thread !== thread || prior.search !== search)) {
+        return json({ error: { code: 'invalid_cursor' } }, 400);
+      }
+      const ids = prior ? prior.ids : [...messages.values()].reverse()
+        .filter(m => m.threadId === thread && (!search || m.body?.includes(search))).map(m => m.id);
+      const nextCursor = ids.length > limit ? 'page/' + pages.size + '?x=2&b=+' : null;
+      if (nextCursor) pages.set(nextCursor, { thread, search, ids: ids.slice(limit) });
+      return json({ items: ids.slice(0, limit).map(id => messages.get(id)).filter(Boolean), nextCursor });
+    }
     if (path === 'sends/by-idempotency-key') {
       native.lookups++;
       const receipt = receipts.get(url.searchParams.get('key')!);
@@ -144,7 +178,7 @@ export async function fixture(t: TestContext, online = true) {
   });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   const api = new NativeClient((server.address() as AddressInfo).port, 'test');
-  const received: Array<{ type: string; text: string; senderKey?: string; origin?: string; blobs?: BlobRef[] }> = [];
+  const received: EventEnvelope[] = [];
   const host: Pick<WorldHost, 'pushEvent' | 'blob'> = {
     blob: handle => blobs.get(handle) ?? null,
     async pushEvent(event) {
@@ -154,9 +188,10 @@ export async function fixture(t: TestContext, online = true) {
         blobs.set(handle, { bytes: Buffer.from(item.bytes), mime: item.mime });
         return { handle, mime: item.mime, name: item.name, fallbackText: item.fallbackText };
       });
-      received.push({ ...event, blobs: refs });
-      return { type: event.type, ts: event.ts, source: event.source, text: event.text,
-        cursor: received.length, origin: 'external', blobs: refs };
+      const delivered: EventEnvelope = { ...event, cursor: received.length + 1, origin: event.origin ?? 'external', blobs: refs };
+      received.push(delivered);
+      world.onEventsSettled([delivered], 'delivered');
+      return delivered;
     },
   };
   function packet(event: WechatEvent) {
@@ -214,7 +249,13 @@ export async function fixture(t: TestContext, online = true) {
   const tool = (name: string, args: object) => world.tools().find(t => t.name === 'wechatagent_' + name)!
     .handler({ ...args }, { role: 'main' } as ToolCallContext);
   const reply = (ref: string, text = '收到', quote = false) => tool('reply', { ref, text, quote });
+  // Simulate the model reading the tool receipt and answering in its own words.
+  const manageAndReply = async (args: { ref:string; [key:string]:unknown }) => {
+    const result = JSON.parse(String(await tool('call_settings', args)));
+    assert.equal(result.私聊通知,'尚未发送');
+    await reply(args.ref, '已核对。' + result.处理结果);
+  };
   const ref = (n = 0) => JSON.parse(received[n].text).回复编号 as string;
-  return { account, world, host, native, sent, after, received, streams, invoke, phase, grant, attachments, uploads, blobs, threads,
-    incoming, push, messages, ref, reply, tool };
+  return { dir, account, world, host, native, sent, after, received, streams, invoke, phase, grant, attachments, uploads, blobs, threads,
+    incoming, push, messages, pages, ref, reply, tool, packets, manageAndReply };
 }

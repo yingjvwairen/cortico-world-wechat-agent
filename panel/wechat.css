@@ -87,9 +87,10 @@
 .wca-audio { width: min(100%, 360px); }
 .wca-world .wca-end { background: #bf414a; border-color: #bf414a; color: #fff; }
 .wca-preview { display: block; width: min(100%, 480px); margin: auto; border-radius: 10px; }
+.wca-permission-list { container-type: inline-size; }
 .wca-permissions {
   display: grid;
-  grid-template-columns: minmax(0,1fr) repeat(3, clamp(46px, 13vw, 78px));
+  grid-template-columns: minmax(0,1fr) repeat(2, clamp(32px, 10cqw, 74px)) clamp(58px, 14cqw, 88px) clamp(36px, 10cqw, 74px) clamp(48px, 12cqw, 80px);
   align-items: center;
   justify-items: center;
   gap: 3px;
@@ -97,6 +98,16 @@
   border-bottom: 1px solid var(--wa-border);
 }
 .wca-permissions > :first-child { justify-self: start; }
+.wca-permissions .wca-names { max-width: 100%; }
+.wca-permissions .wca-names strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@container (max-width: 355px) {
+  .wca-permissions { grid-template-columns: 1fr 1fr 1.6fr 1fr 1.35fr; }
+  .wca-permissions > :first-child { grid-column: 1 / -1; }
+  .wca-permissions.wca-detail > :first-child { display: none; }
+  .wca-permissions .wca-names { width: 100%; display: flex; gap: 6px; align-items: baseline; }
+  .wca-permissions .wca-names strong { flex-shrink: 0; max-width: 70%; }
+}
 .wca-permissions small { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .wca-permissions input { cursor: pointer; }
+.wca-permissions input:disabled { cursor: default; }
 .wca-approval { display: grid; gap: 8px; padding: 14px; border-radius: 12px; background: var(--sheet-2); overflow-wrap: anywhere; }

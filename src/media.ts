@@ -4,7 +4,7 @@ import type { BlobInput, WorldHost } from 'cortico/core/types.ts';
 import { MAX_MEDIA, NativeClient, segment, type Message, type SendReceipt } from './native.ts';
 import { type Speech, pcm16, videoPreview, prepareVideo } from './av.ts';
 
-export type ChatHost = Pick<WorldHost, 'pushEvent'> & Partial<Pick<WorldHost, 'blob' | 'modelFacts'>>;
+export type ChatHost = Pick<WorldHost, 'pushEvent'> & Partial<Pick<WorldHost, 'blob' | 'modelFacts' | 'store'>>;
 export const kinds = ['image', 'sticker', 'file', 'voice', 'video'] as const;
 export type Kind = typeof kinds[number];
 export const labels: Record<Kind, string> = { image: '图片', sticker: '表情包', file: '文件', voice: '语音', video: '视频' };
@@ -178,6 +178,11 @@ export class Media {
     if (kind !== 'file' && !blob.mime.startsWith(family + '/')) throw new Error('附件类型与发送方式不匹配。');
     const name = request.name || handle.split('/').at(-1)?.replace(/^(?:log|mem):/, '') || names[kind];
     return { bytes: Buffer.from(blob.bytes), name: cleanName(name), mime: blob.mime };
+  }
+
+  async stage(handle: string, name: string | undefined, allowed: Set<string>, signal: AbortSignal) {
+    const file = await this.material({ kind: 'file', handle, name }, allowed, signal);
+    return this.api.upload(this.root, file.bytes, file.name, signal, file.mime);
   }
 
   async prepare(request: MediaRequest, allowedHandles: Set<string>, signal: AbortSignal) {

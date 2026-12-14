@@ -7,6 +7,7 @@ import { NativeClient, segment, senderKey } from './native.ts';
 import type { ChatHost } from './media.ts';
 import type { Speech } from './av.ts';
 import { CallAudio } from './call-audio.ts';
+import type { ComputerRequests, ShareRequest } from './computer-requests.ts';
 import { cameras, RemoteVideo, VideoStage } from './video.ts';
 
 const callRef = { type: 'string', description: '微信通话事件中的通话编号' };
@@ -14,12 +15,16 @@ const rect = { type: 'array', items: { type: 'number', minimum: 0, maximum: 1 },
 export const CALL_TOOLS: Omit<ToolDef, 'handler'>[] = [
   {
     name: 'wechatagent_call_settings', tags: ['write'],
-    description: '查询或申请更改聊天的语音、视频开关。仅对已核验的管理员账号，可使用 ref、chat 和 approver 申请增删授权人，等待确认。',
+    description: '无参数查聊天。仅 ref 核验电脑权限。由你结合上下文理解管理员原意，明确指令传 ref、mode=apply、chat 和一个权限开关，按回执用原 ref 文字答复，结果只送原发起人私聊。ask 仅提议待批，list 私聊查询，reject 拒绝相应申请。',
     parameters: { type: 'object', additionalProperties: false,
-      properties: { chat: { type: 'string', description: '查询得到的聊天编号或唯一名称' },
+      properties: { chat: { type: 'string', description: '聊天编号、唯一名称，或本轮真实发言对应的“我”“本群”' },
+        mode: { type: 'string', enum: ['apply','ask','reject','list'], description: 'apply 和 reject 必须是当前管理员的明确指令。省略时仅申请。' },
+        filter: { type: 'string', enum: ['admin','computer','payment','voice','video'], description: '仅 list 可用，筛选开启该权限的聊天。' },
         voice: { type: 'boolean' }, video: { type: 'boolean' },
-        ref: { type: 'string', description: '仅使用标明可申请名单变更的微信回复编号或本次通话发言编号。' },
-        approver: { type: 'boolean', description: 'true 申请添加授权人，false 申请移除。与语音、视频开关分开申请。' } } },
+        ref: { type: 'string', description: '本轮原始微信回复编号或通话发言编号。仅传 ref 核验电脑操作。申请授权用管理员原始发言编号。' },
+        computer: { type: 'boolean', description: '单独管理好友或全群的电脑权限。群授权仅限本群，含新成员。微信申请需管理员 ref，本机申请不传 ref，须在本机确认。' },
+        payment: { type: 'boolean', description: '支付权限，需有电脑权限。' },
+        admin: { type: 'boolean', description: '给已接入好友授予或撤销全部权限，含支付和管理其他管理员。不能给群设置管理员。' } } },
   },
   {
     name: 'wechatagent_invitation', tags: ['act'],
@@ -53,7 +58,7 @@ export const CALL_TOOLS: Omit<ToolDef, 'handler'>[] = [
   },
 ];
 
-interface Peer { id: string; name: string; kind: string; voice: boolean; video: boolean; approver?: boolean }
+interface Peer { id: string; name: string; kind: string; voice: boolean; video: boolean; admin?: boolean; computer?: boolean }
 interface Invitation {
   ref: string;
   peer: Peer;
@@ -63,9 +68,11 @@ interface Invitation {
   kind?: CallType;
   ignored?: boolean;
 }
-interface Manager { id: string; since: number; name: string; pending?: number }
+interface Manager { id: string; grantId: string; since: number; name: string; pending?: number }
 interface Active {
-  utterances?: Map<string, { manager: Manager; started: number; speaker?: string }>;
+  connectedAt?: number;
+  shared?: { desktop?: { sender: string; current: () => boolean }; camera?: { sender: string; current: () => boolean } };
+  shareRevision?: number;
   ref: string;
   peer: Peer;
   kind: CallType;
@@ -115,7 +122,8 @@ export class Calls {
     private readonly peers: () => Peer[], private readonly host: ChatHost,
     private readonly speech: Speech, private readonly petPort: number,
     private readonly identify?: (peer: Peer, sender: string) => Manager | undefined,
-    private readonly handleSpeech?: (peer: Peer, sender: string, text: string, started: number) => Promise<boolean>) {
+    private readonly handleSpeech?: (peer: Peer, sender: string, text: string, started: number) => Promise<boolean>,
+    private readonly computer?: ComputerRequests) {
     this.route = '/accounts/' + segment(account) + '/calls/current';
   }
 
@@ -166,12 +174,13 @@ export class Calls {
     return this.pollTask;
   }
 
-  private async emit(kind: string, data: object, blobs?: BlobInput[], sender?: string) {
+  private async emit(kind: string, data: object, blobs?: BlobInput[], sender?: string, computerRef?: string) {
     if (this.stopped) return;
     const friend = sender && this.peers().find(p => p.kind === 'direct' && p.id === sender);
     await this.host.pushEvent({
       type: 'wechatagent.call', source: 'wechatagent', origin: 'external',
       senderKey: sender ? senderKey(this.account, sender) : undefined, ts: new Date().toISOString(),
+      ...(computerRef && { meta: { computerRef } }),
       text: JSON.stringify({ 微信通话: kind, ...data, ...(friend && { 已接入好友: friend.name }) }), blobs,
     }, { trigger: kind === '对方说话' ? 'preempt' : 'debounce' });
   }
@@ -197,6 +206,7 @@ export class Calls {
       voice: this.features?.directAudio, video: this.features?.directVideo,
       conferenceVideo: this.features?.conferenceVideo, invitations, incoming: invitations[0] ?? null,
       active: a ? { ref: a.ref, name: a.peer.name, kind: a.kind, phase: a.phase, mute: a.mute,
+        canShare: !this.computer?.managed || !!this.audience(a),
         scene: a.stage?.describe(), camera: a.camera || '', hasFrame: !!a.remote?.snapshot() ||
           !!a.conferenceVideo && [...a.conferenceVideo.values()].some(decoder => !!decoder.snapshot()) } : null,
     };
@@ -225,7 +235,18 @@ export class Calls {
         return a.cameraNames;
       } else if (method === 'allow' && a.stage && typeof args[1] === 'boolean' && typeof args[2] === 'string') {
         const camera = args[2];
+        const audience = this.audience(a);
+        if ((args[1] || camera) && this.computer?.managed && !audience) throw new Error('当前好友或群聊没有电脑操作权限。');
         if (camera && camera !== a.camera && !a.cameraNames?.includes(camera)) throw new Error('请选择本机摄像头。');
+        if (this.computer?.managed && audience) {
+          const shared = a.shared ??= {};
+          const current = () => this.valid(a) && this.audience(a) === audience;
+          if (args[1] && !shared.desktop) shared.desktop = { sender: '', current };
+          if (camera && camera !== a.camera) shared.camera = { sender: '', current };
+        }
+        a.shareRevision = (a.shareRevision ?? 0) + 1;
+        if (a.shared && !args[1]) delete a.shared.desktop;
+        if (a.shared && camera !== a.camera) delete a.shared.camera;
         a.camera = camera;
         const revoked = a.stage.grant(args[1], camera);
         if (revoked) await this.resetVideo(a);
@@ -240,10 +261,11 @@ export class Calls {
     return this.snapshot();
   }
 
-  private async notice(a: Active, kind: string, extra: object = {}, blobs?: BlobInput[], sender?: string) {
+  private async notice(a: Active, kind: string, extra: object = {}, blobs?: BlobInput[], sender?: string,
+    computerRef?: string) {
     if (!this.valid(a)) return;
     await this.emit(kind, { 会话: a.peer.name, 群通话: a.peer.kind === 'group', 类型: a.kind,
-      通话编号: a.ref, 画面: a.stage?.describe(), ...extra }, blobs, sender);
+      通话编号: a.ref, 画面: a.stage?.describe(), ...extra }, blobs, sender, computerRef);
   }
 
   private invitation(ref: unknown) {
@@ -371,19 +393,8 @@ export class Calls {
   }
 
   private dropDeparted(a: Active) {
-    for (const [ref, record] of a.utterances ?? []) {
-      if (this.contact(a, record.speaker) !== record.manager.id) a.utterances?.delete(ref);
-    }
-  }
-
-  managerForUtterance(ref: string) {
-    const a = this.active;
-    const record = a?.utterances?.get(ref);
-    if (!a || !record || !this.valid(a) || a.phase !== 'connected' || Date.now() - record.started > 600000) return;
-    const contact = this.contact(a, record.speaker);
-    if (contact !== record.manager.id) return;
-    const manager = this.identify?.(a.peer, contact);
-    if (manager?.since === record.manager.since) return manager;
+    this.checkSharing(a);
+    this.computer?.recheck();
   }
 
   private async attach(a: Active) {
@@ -404,21 +415,22 @@ export class Calls {
     }, this.speech, speaker => this.contact(a, speaker), async (text, started, speaker, contact) => {
       if (!this.valid(a)) return;
       const manager = contact ? this.identify?.(a.peer, contact) : undefined;
-      let ref;
-      if (manager && started >= manager.since) {
-        if (this.handleSpeech && await this.handleSpeech(a.peer, manager.id, text, started)) return;
-        if (!this.valid(a)) return;
-        const records = a.utterances ??= new Map();
-        if (records.size >= 32) records.delete(records.keys().next().value!);
-        ref = 'call:' + fresh();
-        records.set(ref, { manager, started, speaker });
+      // Verify the actual speaker's permissions for each utterance, independently of the caller.
+      if (contact && this.handleSpeech) {
+        if (await this.handleSpeech(a.peer, contact, text, started)) return;
+        if (!this.valid(a) || this.contact(a, speaker) !== contact) return;
       }
+      const speechRef = 'call:' + fresh();
+      const computer = contact && this.computer?.offer(speechRef, a.peer, contact, started,
+        () => this.valid(a) && a.phase === 'connected' && this.contact(a, speaker) === contact, undefined, text, a.ref);
       const bytes = a.peer.kind === 'group' ? (speaker && a.conferenceVideo?.get(speaker)?.snapshot()) : a.remote?.snapshot();
       await this.notice(a, '对方说话', { 转写: text, 发言人: contact || '未确认', 参与者编号: speaker,
-        管理员账号: manager?.name, 待确认申请数: manager?.pending, 发言编号: ref, 可申请名单变更: !!ref }, bytes ? [
+        管理员账号: manager?.name, 待确认申请数: manager?.pending, 发言编号: computer ? speechRef : undefined,
+        ...(computer && { 可核验电脑操作: true }), 可申请名单变更: !!computer && !!manager && started >= manager.since }, bytes ? [
         { bytes, mime: 'image/jpeg', fallbackText: '对方说话时的视频画面' },
-      ] : undefined, contact);
+      ] : undefined, contact, computer ? speechRef : undefined);
     }, failed);
+    a.connectedAt = Date.now();
     a.phase = 'connected';
     void a.audio.listen().then(() => this.broken(a), () => this.broken(a));
     await this.notice(a, '已接通', { 提示: a.peer.kind === 'group'
@@ -480,6 +492,88 @@ export class Calls {
       a.switching = false;
       if (this.valid(a)) this.encode(a);
     }
+  }
+
+  videoRefFor(threadId: string, receivedAt: number) {
+    const a = this.active;
+    return a?.peer.id === threadId && a.phase === 'connected' && a.stage && a.connectedAt !== undefined &&
+      receivedAt >= a.connectedAt && this.valid(a) ? a.ref : undefined;
+  }
+
+  private audience(a: Active, sender?: string) {
+    if (a.peer.kind === 'direct') {
+      if (sender && a.peer.id !== sender) return null;
+      return a.view?.kind === 'direct' && this.computer?.canReceive(a.peer, a.peer.id) ? a.peer.id : null;
+    }
+    if (a.view?.kind !== 'conference' || a.view.groupId !== a.peer.id) return null;
+    const since = this.computer?.groupAccess(a.peer);
+    if (!since) return null;
+    if (sender && !a.view.participants?.some(p => p.contactId === sender && p.membership === 'joined')) return null;
+    return a.peer.id + ':' + since;
+  }
+
+  async prepareShare(callRef: unknown, kind: 'desktop' | 'camera', peerId: string, sender: string,
+    cameraIndex: unknown, authorized: () => boolean): Promise<ShareRequest> {
+    const a = this.requireActive(callRef);
+    const stage = a.stage;
+    const audience = this.audience(a, sender);
+    if (!stage || a.peer.id !== peerId || !audience || a.phase !== 'connected') {
+      throw new Error('须由本次视频通话的在场发言人申请。群视频需管理员已明确授权该群。');
+    }
+    const revision = a.shareRevision ?? 0;
+    const current = () => this.valid(a) && a.phase === 'connected' && this.audience(a) === audience &&
+      (a.peer.kind === 'group' || authorized());
+    const valid = () => current() && this.audience(a, sender) === audience && authorized() && (a.shareRevision ?? 0) === revision;
+    let device = '';
+    let needsChoice = false;
+    if (kind === 'camera') {
+      const devices = await cameras();
+      needsChoice = devices.length > 1 && cameraIndex == null;
+      const index = cameraIndex ?? 1;
+      if (typeof index !== 'number' || !Number.isInteger(index) || !devices[index - 1]) {
+        throw new Error('摄像头不可用，请检查设备编号。');
+      }
+      device = devices[index - 1];
+    }
+    if (!valid()) throw new Error('通话或授权已变化。');
+    const target = (a.peer.kind === 'group' ? '群通话全体成员（含后来加入者）' : '视频通话对方') +
+      '「' + a.peer.name + '」 (' + a.peer.id + ')';
+    const subject = kind === 'desktop' ? '整个桌面及窗口' : '摄像头「' + device + '」';
+    const description = ('允许本次通话向' + target + '展示' + subject +
+      '。桌宠可切换和组合已获准画面。挂断或收回授权时结束。')
+      .replace(/[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/g, ' ');
+    return { description, needsChoice, valid, enable: () => {
+      if (!valid()) throw new Error('通话或授权已变化。');
+      const shared = a.shared ??= {};
+      shared[kind] = { sender, current };
+      a.shareRevision = revision + 1;
+      if (device) a.camera = device;
+      const revoked = stage.grant(kind === 'desktop' || stage.describe().available.includes('desktop'), a.camera ?? '');
+      if (revoked) void this.resetVideo(a).catch(() => this.broken(a));
+      void this.notice(a, '画面授权变化').catch(() => {});
+    } };
+  }
+
+  private checkSharing(a: Active, stop?: string) {
+    if (!a.stage) return false;
+    const blocked = this.computer?.managed && !this.audience(a);
+    const desktop = (blocked && a.stage.describe().available.includes('desktop')) ||
+      (a.shared?.desktop && (stop === '*' || stop === a.shared.desktop.sender || !a.shared.desktop.current()));
+    const camera = (blocked && a.camera) ||
+      (a.shared?.camera && (stop === '*' || stop === a.shared.camera.sender || !a.shared.camera.current()));
+    if (!desktop && !camera) return false;
+    if (desktop) delete a.shared?.desktop;
+    if (camera) { delete a.shared?.camera; a.camera = ''; }
+    a.shareRevision = (a.shareRevision ?? 0) + 1;
+    const revoked = a.stage.grant(!desktop && a.stage.describe().available.includes('desktop'), a.camera ?? '');
+    if (revoked) void this.resetVideo(a).catch(() => this.broken(a));
+    return true;
+  }
+
+  stopSharing(sender: string, manager: boolean) {
+    const a = this.active;
+    if (a) a.shareRevision = (a.shareRevision ?? 0) + 1;
+    return !!a && this.checkSharing(a, manager ? '*' : sender);
   }
 
   private async changeScene(a: Active, layers: unknown) {
@@ -545,6 +639,7 @@ export class Calls {
 
   private releaseMedia(a: Active) {
     a.abort.abort();
+    this.computer?.recheck();
     a.audio?.stop();
     a.stage?.stop();
     a.remote?.stop();
@@ -579,6 +674,7 @@ export class Calls {
 
   async recheck() {
     if (this.active && !this.valid(this.active)) await this.end();
+    if (this.active) this.checkSharing(this.active);
     this.invitations = this.invitations.filter(i => this.peers().some(p => p.id === i.peer.id &&
       p.voice === i.peer.voice && p.video === i.peer.video));
   }
