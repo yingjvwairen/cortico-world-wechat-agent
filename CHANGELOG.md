@@ -7,9 +7,9 @@
 - 通过微信账号识别同名或改名的好友。文字、语音、历史和通话统一标明发言账号，群通话区分邀请人和实际说话人。
 - 支持主动联系、连续发送、引用历史消息、群内 @ 和群通话中途邀请成员，发送结果可逐条核对。
 - 微信助手不再管理人物笔记或要求固定文件名，已有记忆保留在原处。角色和桌宠的提示词可按需调整。
-- 增加可直接使用的提示词示例，覆盖记忆检索、远程操作、网页阅读及按需委托 DSH。使用非官方客户端，部分能力仍在测试中。
+- 增加记忆检索、远程操作、网页阅读及按需委托 DSH 的提示词示例。升级后若仍调用旧工具，请到「系统提示词」点击「立即应用」，保留现有对话。使用非官方客户端，部分能力仍在测试中。
 
-[升级步骤](https://github.com/yingjvwairen/cortico-world-wechat-agent/blob/v1.0.0/README.md#从-0x-升级) · [常见问题和可选提示词](https://github.com/yingjvwairen/cortico-world-wechat-agent/blob/v1.0.0/README.md#常见问题)
+[升级步骤](https://github.com/yingjvwairen/cortico-world-wechat-agent/blob/main/README.md#从-0x-升级) · [常见问题和可选提示词](https://github.com/yingjvwairen/cortico-world-wechat-agent/blob/main/README.md#常见问题)
 
 ## 0.10.0 - 2026-12-15
 
