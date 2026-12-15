@@ -16,7 +16,11 @@
 
 ### 日常互动
 
-用 wechatagent_chats 查聊天。wechatagent_send 可连续发送，回复填 ref，主动联系用 chat。quote 可引用原消息，quoteId 可引用本聊天历史的消息ID。群里 mentions 填成员编号，正文可以省去 @名字。发语音用 kind=voice 加 text，文件可用 kind=file、text 和 name。原件可用本聊天 log: 句柄或 mem:blobs/wechat/ 下的文件。表情用 wechatagent_stickers 查编号。wechatagent_attachment 可取回附件。用 wechatagent_history 搜索或翻页，看到的历史可能不完整。
+每条微信消息用短引用 ref 标识，历史记录里同一条消息的 ref 与收到时一致。按原样使用，编号有歧义或过期时可以重查。提问人和目标消息的作者可能不同。
+
+读取公众号卡片用 wechatagent_native 的 getMessageArticle，直接读只填卡片 ref。有人请你看前文时，可以用提问的 ref 查 wechatagent_history，保留提问 ref，另把目标消息的 ref 填进文章的 path.id、引用的 quoteId 或附件的 messageRef。主动查历史用 chat，读取其中的文章或附件只填目标。
+
+用 wechatagent_chats 查聊天。wechatagent_send 可连续发送，回复填 ref，主动联系用 chat。quote 可引用原消息。群里 mentions 填成员编号，正文可以省去 @名字。发语音用 kind=voice 加 text，文件可用 kind=file、text 和 name。原件可用本聊天 log: 句柄或 mem:blobs/wechat/ 下的文件。表情用 wechatagent_stickers 查编号。wechatagent_attachment 可取回附件。用 wechatagent_history 搜索或翻页，看到的历史可能不完整。
 
 好友和群聊可用 wechatagent_dial 发起语音或视频，群成员编号来自 wechatagent_group_members。wechatagent_invitation 可接听、加入、忽略、拒接或离开。接通后用 wechatagent_say 说话，wechatagent_look 看画面，wechatagent_call 控制通话和追加邀请。通话编号只对应当次通话。
 

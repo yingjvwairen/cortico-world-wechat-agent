@@ -84,6 +84,13 @@ export async function fixture(t: TestContext, online = true) {
         state:auth.result === 'confirmed' ? 'succeeded' : 'needs_review',
         result: { localCommitted:true, remoteOutcome:auth.result } });
     }
+    if ((path==='forwards' || path==='favorites') && req.method==='POST') {
+      let raw = '';
+      for await (const chunk of req) raw += chunk;
+      const body=JSON.parse(raw);
+      socialActions.push({path,method:req.method,body,key:req.headers['idempotency-key'] as string});
+      return json({id:'forward-1',accountId:'test',state:'queued'},202);
+    }
     if (path.startsWith('contact-requests') || path === 'moments' || path.startsWith('account-operations/social-')) {
       const id = path.split('/')[1];
       if (req.method === 'GET') {
@@ -196,6 +203,7 @@ export async function fixture(t: TestContext, online = true) {
     }
     if (/^messages\/[^/]+\/article$/.test(path)) {
       const id = path.split('/')[1];
+      if (id==='unavailable-card') return json({error:{code:'article_unavailable'}},502);
       if (!messages.get(id)?.link?.url?.startsWith('https://mp.weixin.qq.com/')) return json({}, 400);
       return json({ messageId: id, markdown: '模拟公众号文章正文'.repeat(id === 'long-article' ? 1000 : 1) });
     }
@@ -317,7 +325,7 @@ export async function fixture(t: TestContext, online = true) {
   const tool = (name: string, args: object, callId?: string) => world.tools().find(t => t.name === 'wechatagent_' + name)!
     .handler({ ...args }, { role: 'main', callId } as ToolCallContext);
   const reply = (ref: string, text = '收到', quote = false) => tool('send', { ref, text, quote });
-  const ref = (n = 0) => JSON.parse(received[n].text).回复编号 as string;
+  const ref = (n = 0) => JSON.parse(received[n].text).ref as string;
   return { dir, account, accounts, auth, api, world, host, native, sent, requests, requestReads, socialActions, after, received, streams, invoke, phase, grant, attachments, uploads, blobs, threads,
     incoming, push, messages, pages, receipts, ref, reply, tool, packets };
 }

@@ -1,6 +1,6 @@
 {
   "name": "cortico-world-wechat-agent",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "让 Coopanion 桌宠参与微信私聊和群聊，收发文字与多媒体、引用和 @ 成员、拨打或接听语音与视频通话。按微信账号区分同名好友，可切换账号、查询本机历史和发送回执。使用非官方客户端，仅支持 Windows x64。",
   "type": "module",
   "license": "MIT",
@@ -93,12 +93,14 @@
   "scripts": {
     "audit:wechat": "node --import tsx scripts/audit.ts",
     "typecheck": "tsc --noEmit",
-    "test": "node --import tsx --test --test-concurrency=1 tests/*.test.ts"
+    "test": "node --import tsx --test --test-concurrency=1 tests/*.test.ts",
+    "test:panel": "node --import tsx --test tests/timeline-panel.mjs"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",
     "@types/ws": "^8.18.2",
     "cortico": "0.2.21",
+    "playwright-core": "1.66.0",
     "tsx": "^4.19.2",
     "typescript": "^5.7.2"
   },

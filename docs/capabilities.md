@@ -7,7 +7,7 @@
 
 | 场景 | 入口 | 范围 |
 | --- | --- | --- |
-| 找聊天与历史 | wechatagent_chats、wechatagent_history | 接入范围内可按聊天主动查阅。消息 ID 可引用，不授予委托权限。 |
+| 找聊天与历史 | wechatagent_chats、wechatagent_history | 接入范围内可按聊天主动查阅。用短引用 ref 定位消息。当前提问与所选历史消息分别核对。 |
 | 会话和发言人 | wechatagent_chats、消息及通话事件 | 用 wechatId 识别发言账号并精确查找好友或群成员，chat 指定目标会话。记忆由 Coopanion 管理。 |
 | 发送 | wechatagent_send | 自主联系用 chat，原聊天用 ref。目标与来源分别记录。文字和媒体使用相同的回执机制。 |
 | 联系人与朋友圈 | wechatagent_native、wechatagent_job | 自主查看和处理好友申请，发布自己的朋友圈。群管理等账号操作由桌宠按实际情况判断。 |

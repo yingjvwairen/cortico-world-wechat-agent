@@ -49,7 +49,7 @@ export class Outbox {
 
   constructor(private readonly api: NativeClient, private readonly account: string,
     private readonly rows: Delivery[], private readonly signal: AbortSignal,
-    private readonly flush: () => void, private readonly changed: () => void) {
+    private readonly flush: () => void, private readonly changed: (thread: string) => void) {
     this.prefix = '/accounts/' + segment(account);
   }
 
@@ -64,7 +64,6 @@ export class Outbox {
     row.attempt.hidden = true;
     try { this.flush(); } catch (e) { row.attempt.hidden = false; throw e; }
     if (this.lastReceipt?.ref === ref) this.lastReceipt = undefined;
-    this.changed();
   }
 
   update(receipt: SendReceipt) {
@@ -167,7 +166,7 @@ export class Outbox {
     a.problem=a.state==='needs_review'?'unknown':undefined;
     if (checked) a.checked=Date.now();
     if (!this.signal.aborted && this.rows.includes(source)) this.flush();
-    if (finished(a.state)) this.changed();
+    if (finished(a.state)) this.changed(source.threadId);
     return this.receiptFeedback(source, receiptText(a.state));
   }
 

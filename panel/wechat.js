@@ -84,7 +84,7 @@ function badge(name, group=false) {
   return node;
 }
 
-function messageNodes(rows, focus, query='') {
+function messageNodes(rows, focus, query='', expanded=new Set()) {
   const nodes=[];
   let day='',last;
   for(const item of rows) {
@@ -124,8 +124,9 @@ function messageNodes(rows, focus, query='') {
         if(pos>=0)body.append(item.text.slice(0,pos),element('mark','',item.text.slice(pos,pos+query.length)),item.text.slice(pos+query.length));
         else body.textContent=item.text;
         if(item.text.length>700) {
-          body.classList.add('is-folded');
-          const expand=element('button','wca-text-btn','展开全文');
+          const folded=!expanded.has(item.id);
+          body.classList.toggle('is-folded',folded);
+          const expand=element('button','wca-text-btn',folded?'展开全文':'收起');
           expand.type='button';
           expand.onclick=()=>{expand.textContent=body.classList.toggle('is-folded')?'展开全文':'收起';};
           bubble.append(body,expand);
@@ -293,13 +294,22 @@ function conversationPanel(ctx, shell, run) {
   shell.append(layout);
 
   let status,selected='',items=[],rows=[],next=null,filterTimer,findTimer,focusRef='',query='';
-  let listSeq=0, seq=0, paging=false, watching=false, pendingChange=false, deferred=false, lastCheck=0;
+  let listSeq=0, seq=0, paging=false, watching=false, depth=1;
+  let lastCheck=0, lastRead=0, listedVersions={}, readVersion, currentPreview;
+  const unseen=new Set();
+  const recheckMs=45000;
   const onSmall=()=>getComputedStyle(back).display!=='none';
   const stale=(token)=>ctx.signal.aborted || token!==seq;
   const nearBottom=()=>scroll.scrollHeight-scroll.clientHeight-scroll.scrollTop<55;
   const selectedPeer=()=>items.find(x=>x.id===selected);
   const pending=()=>status?.outstanding?.filter(x=>x.thread===selected) || [];
   const fmtType=peer=>peer.kind==='group'?'群聊':'好友';
+  function syncPreview() {
+    if(currentPreview && currentPreview.id===selected){
+      items=items.map(p=>p.id===selected?{...p,...currentPreview}:p);
+    }
+    items.sort((a,b)=>(b.time||0)-(a.time||0));
+  }
   function paintList() {
     const term=filter.input.value.trim().toLowerCase();
     const top=list.scrollTop;
@@ -515,8 +525,8 @@ function conversationPanel(ctx, shell, run) {
     return node;
   }
   function showJump() {
-    jump.hidden=!!query || !!focusRef || !rows.length || (!pendingChange && !focusRef && nearBottom());
-    const label=pendingChange?'有新消息':'回到最新';
+    jump.hidden=!!query || !!focusRef || !rows.length || (!unseen.size && nearBottom());
+    const label=unseen.size?'有新消息':'回到最新';
     if(jump.title!==label){
       jump.title=label;
       jump.setAttribute('aria-label',label);
@@ -525,7 +535,8 @@ function conversationPanel(ctx, shell, run) {
   }
   function latest() {
     clearTimeout(findTimer);
-    if(!focusRef && !query && !pendingChange && !deferred && searchRow.hidden && rows.length) {
+    if(!focusRef && !query && searchRow.hidden && rows.length) {
+      unseen.clear();
       scroll.scrollTop=scroll.scrollHeight;showJump();return;
     }
     find.input.value=query=focusRef='';
@@ -545,7 +556,7 @@ function conversationPanel(ctx, shell, run) {
     clearTimeout(findTimer);
     searchRow.hidden=true;
     find.input.value='';
-    if(query || focusRef || deferred || scroll.hasAttribute('aria-busy')){query=focusRef='';void load('replace');}
+    if(query || focusRef || scroll.hasAttribute('aria-busy')){query=focusRef='';void load('replace');}
     paintHeader();
   }
   function select(id,open) {
@@ -570,6 +581,66 @@ function conversationPanel(ctx, shell, run) {
     void load('replace');
   }
 
+  // Read the same window again from the head. Native cursors describe an older
+  // snapshot, so merging by the newest overlapping ID would keep deleted rows.
+  async function readWindow(mode, token, dest) {
+    const older=mode==='older';
+    const quiet=mode==='update';
+    const read=(cursor,ref)=>ctx.invoke('messages',[status.binding,dest,query,cursor,ref]);
+    const page=await read(older?next:null,!older && focusRef || null);
+    if(stale(token) || dest!==selected)return;
+    if(!quiet || page.missingAnchor)return page;
+    const chunks=[page.items];
+    const first=!nearBottom() && readingPosition();
+    const mark=first && rows.find(r=>r.id===first.id);
+    // New arrivals can push the reading position just past a page boundary.
+    // Allow one extra page for it, without walking the rest of a large history.
+    const seen=new Set();
+    while(page.next) {
+      if(chunks.length>=depth) {
+        const oldest=chunks.at(-1)[0];
+        if(chunks.length>depth || !mark || !oldest || oldest.time<mark.time ||
+            chunks.some(c=>c.some(m=>m.id===mark.id)))break;
+      }
+      if(seen.has(page.next))throw Error('微信返回了重复的翻页位置。');
+      seen.add(page.next);
+      const more=await read(page.next,null);
+      if(stale(token) || dest!==selected)return;
+      chunks.push(more.items);
+      page.partial ||= more.partial;
+      page.next=more.next;
+    }
+    page.items=chunks.reverse().flat();
+    return page;
+  }
+
+  function readingPosition(available) {
+    const top=scroll.getBoundingClientRect().top;
+    let previous;
+    for (const node of messages.children) {
+      if(!node.dataset.mid || (available && !available.has(node.dataset.mid)))continue;
+      const rect=node.getBoundingClientRect();
+      const mark={id:node.dataset.mid,offset:rect.top-top};
+      if(rect.bottom>top)return mark;
+      previous=mark;
+    }
+    return previous;
+  }
+
+  function trackArrivals(before, after, ids, following) {
+    if(following || query || focusRef || !before.length) { unseen.clear();return; }
+    for(const id of unseen)if(!ids.has(id))unseen.delete(id);
+    const tail=before.at(-1);
+    const boundary=after.findIndex(m=>m.id===tail.id);
+    const old=new Set(before.map(m=>m.id));
+    // A changed preview, an edited bubble or a backfilled older row isn't an arrival.
+    for(let i=after.length-1;i>boundary;i--){
+      const m=after[i];
+      if(old.has(m.id))break;
+      if(boundary>=0 || (tail.time && m.time>tail.time))unseen.add(m.id);
+    }
+  }
+
   async function load(mode='replace') {
     const older=mode==='older';
     const quiet=mode==='update';
@@ -577,8 +648,13 @@ function conversationPanel(ctx, shell, run) {
     const token=++seq;
     const dest=selected;
     paging=true;
+    if(!older){
+      readVersion=status.timelineVersions?.[dest];
+      lastRead=Date.now();
+    }
     if(!older && !quiet){
-      rows=[];next=null;pendingChange=false;deferred=false;
+      currentPreview=undefined;
+      rows=[];next=null;depth=1;unseen.clear();
       nav.replaceChildren();
       messages.replaceChildren();
       scroll.scrollTop=0;
@@ -588,42 +664,56 @@ function conversationPanel(ctx, shell, run) {
     scroll.setAttribute('aria-busy','true');
     if(older)nav.textContent='正在加载…';
     try{
-      const page=await ctx.invoke('messages',[status.binding,dest,query,older?next:null,!older && focusRef || null]);
-      if(stale(token) || dest!==selected)return;
+      const page=await readWindow(mode,token,dest);
+      if(!page || stale(token) || dest!==selected)return;
+      if(page.missingAnchor && focusRef){
+        focusRef='';
+        paintNotice();
+        ctx.ui.toast('未找到原消息，已返回最新记录。');
+        return load('replace');
+      }
       const anchor=page.anchor || (older?messages.querySelector('.is-target')?.dataset.mid:'');
       if(focusRef && !older && !anchor)throw Error('未找到原消息，请在微信中按时间核对。');
-      const stick=nearBottom();
-      if(quiet && rows.length && !stick) {
-        pendingChange=true;deferred=true;showJump();return;
-      }
-      const firstVisible=older && [...messages.children].find(el=>el.dataset.mid && el.offsetTop+el.offsetHeight>=scroll.scrollTop);
-      const mark=firstVisible?{id:firstVisible.dataset.mid, y:firstVisible.getBoundingClientRect().top}:null;
-      const previousHeight=scroll.scrollHeight;
-      const previousTop=scroll.scrollTop;
       const before=rows;
-      if (quiet && !page.items.length && rows.length && page.partial) return;
-      const overlap=quiet && page.items.length ? rows.findIndex(m=>m.id===page.items[0].id) : -1;
-      const ordered=older?[...page.items,...rows]:overlap>0?[...rows.slice(0,overlap),...page.items]:page.items;
-      const unique=new Map(ordered.map(m=>[m.id,m]));
-      rows=[...unique.values()];
-      if(overlap<=0)next=page.next;
-      if(quiet && before.length && JSON.stringify(before)===JSON.stringify(rows)){showJump();return;}
-      if(!older){pendingChange=false;deferred=false;}
+      const ids=new Map((older?[...page.items,...before]:page.items).map(m=>[m.id,m]));
+      if(quiet && page.partial && before.some(m=>!ids.has(m.id)))return;
+      const current=[...ids.values()];
+      const same=quiet && JSON.stringify(before)===JSON.stringify(current);
+      const follow=quiet && !query && !focusRef && nearBottom();
+      const mark=!same && (older || (quiet && !follow)) && readingPosition(ids);
+      if(quiet)trackArrivals(before,current,ids,follow);
+      if(older)depth++;
+      rows=current;
+      next=page.next;
+      // A native thread summary can lag behind the actual last message.
+      // Search results and receipt locations are not the head of a chat.
+      if(!same && !older && !focusRef && !query && !page.partial){
+        const last=rows.at(-1);
+        const sender=last?.own?'我':selectedPeer()?.kind==='group'?last?.sender:'';
+        const text=last?.text || (last?.kind?'['+last.kind+']':'');
+        currentPreview={id:dest,lastId:last?.id,time:last?.time||0,unavailable:false,
+          preview:text?((sender?sender+'：':'')+text.replace(/\s+/g,' ')).slice(0,128):''};
+        syncPreview();
+        paintList();
+      }
       nav.replaceChildren();
       if(next){
         const more=element('button','wca-text-btn','加载更早消息');
         more.type='button';more.onclick=()=>void load('older');nav.append(more);
       }else if(rows.length)nav.textContent=query?'没有更多结果':'已到本机记录起点';
       if(page.partial)nav.append(element('span','wca-partial','本机记录可能不完整'));
-      messages.replaceChildren(...messageNodes(rows,anchor,query));
+      if(same){showJump();return;}
+      const expanded=new Set([...messages.querySelectorAll('.wca-msg-text:not(.is-folded)')]
+        .filter(n=>n.nextElementSibling?.tagName==='BUTTON').map(n=>n.closest('[data-mid]').dataset.mid));
+      messages.replaceChildren(...messageNodes(rows,anchor,query,expanded));
       if(!rows.length) messages.append(empty(query?'没有匹配的消息':'暂无本地消息',query?'换个关键词试试':'此聊天的新消息同步后会显示在这里'));
-      if(anchor && !older){
+      if(mark){
+        const n=[...messages.children].find(el=>el.dataset.mid===mark.id);
+        if(n)scroll.scrollTop+=n.getBoundingClientRect().top-scroll.getBoundingClientRect().top-mark.offset;
+      }else if(anchor && !older){
         const target=[...messages.children].find(el=>el.dataset.mid===anchor);
         if(target)scroll.scrollTop+=target.getBoundingClientRect().top-scroll.getBoundingClientRect().top-scroll.clientHeight/2+target.offsetHeight/2;
-      }else if(older){
-        const replacement=mark && [...messages.children].find(el=>el.dataset.mid===mark.id);
-        scroll.scrollTop=replacement ? previousTop+replacement.getBoundingClientRect().top-mark.y : previousTop+scroll.scrollHeight-previousHeight;
-      }else scroll.scrollTop=scroll.scrollHeight;
+      }else if(!older && (!quiet || follow))scroll.scrollTop=scroll.scrollHeight;
       showJump();
     }catch(err){
       if(stale(token))return;
@@ -637,37 +727,32 @@ function conversationPanel(ctx, shell, run) {
       }
     }
   }
-  async function loadList(force=false) {
+
+  async function loadList(force=false,threads) {
     if(!status?.binding || ctx.signal.aborted)return;
     const token=++listSeq;
+    listedVersions=status.timelineVersions || {};
+    if(!threads)lastCheck=Date.now();
     const binding=status.binding;
     refresh.disabled=true;
     refresh.classList.add('is-busy');
     try{
-      const value=await ctx.invoke('conversations',[binding]);
+      const value=await ctx.invoke('conversations',threads?[binding,threads]:[binding]);
       if(ctx.signal.aborted || token!==listSeq || binding!==status.binding)return;
       listError.textContent='';
-      const prior=selectedPeer();
       const updated=new Map(value.map(r=>[r.id,r]));
-      const latestIds=new Map(status.grants.map(p=>[p.id,p]));
-      items=value.filter(p=>latestIds.has(p.id));
-      for(const [id,p] of latestIds)if(!updated.has(id))items.push(p);
-      const now=selectedPeer();
+      const previous=new Map(items.map(r=>[r.id,r]));
+      items=status.grants.map(p=>updated.get(p.id) || previous.get(p.id) || p);
+      syncPreview();
       paintList();
-      if(!now && items.length)select(items[0].id,false);
-      else if(now){
-        const changed=prior?.lastId!==now.lastId || prior?.preview!==now.preview || prior?.time!==now.time;
-        if(force){paintHeader();void load('replace');}
-        else if(picking || query || focusRef || !nearBottom() || paging || !searchRow.hidden) {
-          if(changed){pendingChange=true;deferred=true;showJump();}
-        } else if(changed || !rows.length)void load('update');
-      }
+      if(!selectedPeer() && items.length)select(items[0].id,false);
+      else if(force){paintHeader();void load('replace');}
     }catch(e){
       if(token!==listSeq || ctx.signal.aborted)return;
       listError.textContent='未能更新列表，点刷新重试';
       if(!selected && items.length)select(items[0].id,false);
     }finally{
-      if(token===listSeq){refresh.disabled=false;refresh.classList.remove('is-busy');lastCheck=Date.now();}
+      if(token===listSeq){refresh.disabled=false;refresh.classList.remove('is-busy');}
     }
   }
   function reset() {
@@ -675,7 +760,8 @@ function conversationPanel(ctx, shell, run) {
     seq++;listSeq++;
     selected=query=focusRef=find.input.value=filter.input.value='';
     items=[];rows=[];next=null;paging=false;
-    pendingChange=deferred=false;
+    unseen.clear();depth=1;lastRead=lastCheck=0;listedVersions={};readVersion=currentPreview=undefined;
+    refresh.disabled=false;refresh.classList.remove('is-busy');
     list.replaceChildren();messages.replaceChildren();nav.replaceChildren();
     identity.replaceChildren();actions.replaceChildren();notice.replaceChildren();
     notice.hidden=searchRow.hidden=jump.hidden=true;
@@ -693,7 +779,7 @@ function conversationPanel(ctx, shell, run) {
     },240);
   };
   find.input.onkeydown=e=>{if(e.key==='Escape')stopSearch();};
-  scroll.onscroll=()=>{showJump();};
+  scroll.onscroll=()=>{if(nearBottom())unseen.clear();showJump();};
   ctx.signal.addEventListener('abort',reset,{once:true});
   return {
     busy(value){watching=value;actions.inert=value;},
@@ -702,7 +788,6 @@ function conversationPanel(ctx, shell, run) {
       const available=!s.offline && !!s.grants?.length && !!s.binding;
       const accountChanged=prev?.binding!==s.binding;
       const peersChanged=JSON.stringify(prev?.grants)!==JSON.stringify(s.grants);
-      const newEvents=prev?.timelineVersion!==s.timelineVersion;
       const noticesChanged=JSON.stringify(prev?.outstanding)!==JSON.stringify(s.outstanding);
       status=s;
       layout.hidden=!available;
@@ -710,7 +795,19 @@ function conversationPanel(ctx, shell, run) {
       if(accountChanged || peersChanged || !items.length){
         reset();items=[...s.grants];paintList();void loadList();
       }else {
-        if (newEvents || (!refresh.disabled && Date.now()-lastCheck>45000))void loadList();
+        // Preview refreshes and history refreshes have separate clocks. Events in
+        // another thread must neither invalidate this view nor postpone a local check.
+        const now=Date.now();
+        if(!refresh.disabled){
+          const changed=s.grants.filter(p=>s.timelineVersions?.[p.id]!==listedVersions[p.id]);
+          if(now-lastCheck>=recheckMs)void loadList();
+          else if(changed.length)void loadList(false,changed.map(p=>p.id));
+        }
+        if(selected && !paging && find.input.value.trim()===query){
+          if(focusRef && !pending().some(item=>item.ref===focusRef && item.canLocate)){
+            focusRef='';paintNotice();void load('replace');
+          }else if(readVersion!==s.timelineVersions?.[selected] || now-lastRead>=recheckMs)void load('update');
+        }
         if(noticesChanged)paintList();
         const controlsChanged=noticesChanged || JSON.stringify([prev.peers,prev.speech,prev.voice,prev.video,prev.conferenceCreate,prev.conferenceAudio,prev.conferenceVideo,prev.conferenceInvite,prev.active?.ref,prev.active?.phase,!!prev.incoming])!==
           JSON.stringify([s.peers,s.speech,s.voice,s.video,s.conferenceCreate,s.conferenceAudio,s.conferenceVideo,s.conferenceInvite,s.active?.ref,s.active?.phase,!!s.incoming]);

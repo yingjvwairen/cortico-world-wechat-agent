@@ -57,15 +57,24 @@ export class Timeline {
   private readonly bookmarks=new Map<string,Bookmark>();
   private readonly members=new Map<string,{name:string; until:number}>();
   private readonly prefix:string;
-  private revision=0;
+  private readonly revisions = new Map<string, number>();
+  private revision = 0;
   constructor(private readonly api:NativeClient, private readonly account:string,
     private readonly peers:()=>Peer[], private readonly signal:AbortSignal) {
     this.prefix='/accounts/'+segment(account);
   }
 
-  get version() { return this.revision; }
-  changed() { this.revision++; }
-  reset() { this.bookmarks.clear(); this.members.clear(); this.changed(); }
+  // A version signals that this chat needs a fresh read, not that a message arrived.
+  get versions() {
+    return Object.fromEntries(this.peers().map(p => [p.id, this.revisions.get(p.id) ?? 0]));
+  }
+  changed(thread: string) { this.revisions.set(thread, ++this.revision); }
+  reset(threads: readonly string[]) {
+    this.bookmarks.clear();
+    this.members.clear();
+    this.revisions.clear();
+    for (const thread of threads) this.changed(thread);
+  }
 
   private assertPeer(p:Peer) {
     this.signal.throwIfAborted();
@@ -91,8 +100,12 @@ export class Timeline {
     } catch {return fallback;}
   }
 
-  async conversations() {
-    const peers=[...this.peers()];
+  async conversations(threads?: unknown) {
+    if (threads !== undefined && (!Array.isArray(threads) || !threads.every(id=>typeof id==='string'))) {
+      throw new Error('请指定要更新的会话。');
+    }
+    const only = Array.isArray(threads) ? new Set(threads) : undefined;
+    const peers=this.peers().filter(p=>!only || only.has(p.id));
     const rows=await pool(peers,5,async p=>{
       this.assertPeer(p);
       const base={id:p.id,name:p.name,kind:p.kind};
@@ -152,7 +165,7 @@ export class Timeline {
       try{
         data=await this.api.json<Page>(this.prefix+'/threads/'+segment(peer.id)+'/messages?'+q,this.signal);
       }catch(e){
-        if (e instanceof NativeError && e.statusCode===404 && !next) return {items:[],next:null,partial:false};
+        if (e instanceof NativeError && e.statusCode===404 && !next) return {items:[],next:null,partial:false,missingAnchor:!!anchor};
         throw e;
       }
       this.assertPeer(peer);
@@ -165,7 +178,7 @@ export class Timeline {
       if(!anchor || (hit=items.some(m=>m.id===anchor.message)) || !next) break;
       newer=items.slice(-6);
     }
-    if(anchor && !hit) throw new Error('本机记录里未找到这条提问，请在微信中按时间核对。');
+    if(anchor && !hit) return {items:[],next:null,partial,missingAnchor:true};
     // Keep the replies immediately after a question even when it is on a page boundary.
     if (anchor && newer.length) items=[...newer,...items];
     const senders=peer.kind==='group' ? [...new Set(items.flatMap(m=>

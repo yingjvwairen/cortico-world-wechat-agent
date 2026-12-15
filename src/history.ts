@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
+import type { MessageRefs } from './message-refs.ts';
 import { NativeClient, NativeError, messageAuthor, segment, type Message } from './native.ts';
 
 export const DEFAULT_HISTORY_LIMIT = 24;
@@ -7,7 +8,7 @@ export const MAX_HISTORY_LIMIT = 100;
 const RESULT_BUDGET = 7600;
 const MAX_CURSORS = 64;
 const lifetime = 30 * 60_000;
-const expired = '历史查询已过期或不属于这条消息，请用原回复编号重新查询。';
+const expired = '历史查询已过期或不属于这条消息，请用原提问的 ref 或原聊天重查。';
 
 // A pasted URL and an Official Account share can point to the same page. Only
 // the native share carries the article record expected by getMessageArticle.
@@ -17,7 +18,7 @@ export function linkFields(message: Message) {
       const url = new URL(message.link.url);
       if (url.protocol !== 'http:' && url.protocol !== 'https:') return {};
       if (url.hostname === 'mp.weixin.qq.com' && !url.username && !url.password && !url.port) {
-        return { 链接类型: '公众号文章卡片', 文章消息ID: message.id };
+        return { 链接类型: '公众号文章卡片' };
       }
       return { 链接类型: '网页分享卡片' };
     } catch { return {}; }
@@ -36,7 +37,7 @@ interface Position {
 }
 
 interface Continuation {
-  ref: string;
+  ref?: string;
   thread: string;
   search: string;
   limit: number;
@@ -47,7 +48,7 @@ interface Continuation {
 
 interface Page { items: Message[]; nextCursor?: string | null }
 interface Context {
-  ref: string;
+  ref?: string;
   thread: string;
   group: boolean;
   check(): void;
@@ -56,6 +57,10 @@ interface Context {
 }
 
 const fingerprint = (text: string) => createHash('sha256').update(text).digest('hex');
+
+export function articleFingerprint(m:Message) {
+  return linkFields(m).链接类型==='公众号文章卡片' ? fingerprint(m.link!.url!) : undefined;
+}
 
 function prefixLength(text: string, budget: number) {
   // Bound the actual JSON size, including escaped quotes, backslashes and newlines.
@@ -73,34 +78,8 @@ function prefixLength(text: string, budget: number) {
 export class ThreadHistory {
   // Only keep paging positions, never chat bodies. Tokens are scoped to this signed-in session.
   private readonly cursors = new Map<string, Continuation>();
-  private readonly articles = new Map<string, { id: string; thread: string; server: string | null; digest: string }>();
-
-  endTurn() { this.articles.clear(); }
-
-  forgetArticle(thread: string, id?: string, server?: string) {
-    for (const [key, card] of this.articles) {
-      if (card.thread === thread && (id ? id === card.id : server && card.server === server)) this.articles.delete(key);
-    }
-  }
-
-  article(ref: string, id: string) {
-    return this.articles.get(JSON.stringify([ref, id]));
-  }
-
-  private noteArticle(ctx: Context, message: Message) {
-    if (linkFields(message).链接类型 !== '公众号文章卡片') return;
-    const key = JSON.stringify([ctx.ref, message.id]);
-    if (this.articles.size >= MAX_HISTORY_LIMIT * 2) this.articles.delete(this.articles.keys().next().value!);
-    this.articles.set(key, { id: message.id, thread: ctx.thread, server: message.serverId, digest: fingerprint(message.link!.url!) });
-  }
-
-  matchesArticle(ref: string, message: Message) {
-    const record = this.article(ref, message.id);
-    return record && record.thread === message.threadId && record.server === message.serverId &&
-      linkFields(message).链接类型 === '公众号文章卡片' && record.digest === fingerprint(message.link!.url!);
-  }
-
-  constructor(private readonly api: NativeClient, private readonly prefix: string, private readonly account: string) {}
+  constructor(private readonly api: NativeClient, private readonly prefix: string, private readonly account: string,
+    private readonly refs:MessageRefs) {}
 
   private position(ctx: Context, args: Record<string, unknown>): Continuation {
     if (Object.keys(args).some(k => !['ref', 'cursor', 'search', 'limit'].includes(k))) {
@@ -178,7 +157,8 @@ export class ThreadHistory {
       }
       const body = ctx.text(m);
       if (entry.digest && entry.digest !== fingerprint(body)) throw new Error('这条消息已变化，请重新查询历史。');
-      const head = { 消息ID:m.id, 时间: m.createdAt, 发送者: m.direction === 'outgoing' ? '我' : undefined,
+      // Budget the longest possible ref before choosing distinct prefixes for the page.
+      const head = { ref:'0'.repeat(24), 时间: m.createdAt, 发送者: m.direction === 'outgoing' ? '我' : undefined,
         wechatId:messageAuthor(m,ctx.group) ?? null, ...linkFields(m),
         ...(entry.offset && { 接续上页: true }) };
       const text = body.slice(entry.offset ?? 0);
@@ -202,10 +182,9 @@ export class ThreadHistory {
     ctx.check();
     const nextCursor = remaining.length || native ? this.remember({ ...pos, native, remaining }) : null;
     // A recall can arrive while a later spillover row is being fetched.
-    const visible = messages.filter(({ message }) => !ctx.recalled(message)).map(({ row, message }) => {
-      this.noteArticle(ctx, message);
-      return row;
-    });
+    const selected = messages.filter(({message})=>!ctx.recalled(message));
+    const keys = selected.map(({message})=>this.refs.remember(ctx.ref,message,articleFingerprint(message)));
+    const visible = selected.map(({row},i)=>({...row,ref:this.refs.short(keys[i])}));
     return JSON.stringify({ messages: visible, nextCursor });
   }
 }

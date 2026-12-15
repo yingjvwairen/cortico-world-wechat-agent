@@ -73,8 +73,8 @@ test('可以引用本聊天旧消息，不能越过聊天边界或引用已撤�
   f.incoming('recalled','alice',{recall:{}},'catchup');
   const chat='青禾';
   const data=asJson(await f.tool('history',{chat,search:'旧资料'}));
-  assert.equal(data.messages[0].消息ID,'old');
-  await f.tool('send',{chat,text:'补充说明',quoteId:'old'});
+  assert.match(data.messages[0].ref,/^[a-f0-9]{8}$/);
+  await f.tool('send',{chat,text:'补充说明',quoteId:data.messages[0].ref});
   assert.equal((f.sent[0].body.quote as any).messageId,'old');
   for (const id of ['another','recalled']) await assert.rejects(f.tool('send',{chat,text:'越界',quoteId:id}));
   assert.equal(f.sent.length,1);
@@ -92,7 +92,7 @@ test('重启后待核对回执不丢失，半小时前的同聊天消息可补�
   const row=saved.sources[0];
   row.createdAt-=7200000;
   const attempt={digest:createHash('sha256').update(JSON.stringify(['原有消息',false])).digest('hex'),state:'needs_review',hidden:true};
-  saved.deliveries.push({ref,sourceRef:ref,threadId:'alice',messageId:row.messageId,attempt});
+  saved.deliveries.push({ref:row.ref,sourceRef:row.ref,threadId:'alice',messageId:row.messageId,attempt});
   writeFileSync(file,JSON.stringify(saved));
   await f.world.start(f.host);
   await f.phase('online');

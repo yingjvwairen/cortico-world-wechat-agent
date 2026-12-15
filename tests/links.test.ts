@@ -28,7 +28,7 @@ test('群友先贴网址，历史保留资料，本轮身份来自真正的提�
   const result = JSON.parse(String(await f.tool('history', {ref})));
   assert.equal(result.messages[1].内容, address);
   assert.equal(result.messages[1].链接类型, '文本网址');
-  assert.equal(result.messages[1].回复编号, undefined);
+  assert.equal(result.messages[1].ref,f.ref(0));
   await assert.rejects(f.tool('native', {ref:f.ref(0),operation:'getMessageArticle'}), /可直接使用浏览器/);
   assert.equal(source.wechatId,'someone');
   assert.equal(source.会话编号,question.会话编号);
@@ -52,7 +52,7 @@ test('只把真正的公众号文章卡片交给原生接口，普通网页卡�
   await assert.rejects(read(f.ref(1)), /普通网址/);
   assert.match(String(await read(f.ref(2))),/模拟公众号文章正文/);
   const h=JSON.parse(String(await f.tool('history',{ref:f.ref(2)})));
-  assert.equal(h.messages[0].文章消息ID,'article');
+  assert.equal(h.messages[0].ref,f.ref(2));
   assert.equal(h.messages[1].文章消息ID,undefined);
   await assert.rejects(f.tool('native',{ref:f.ref(),operation:'getMessageArticle',path:{id:'article'}}));
   f.messages.get('article')!.recall={};
@@ -83,10 +83,10 @@ test('无管理员和电脑授权也能定位群友分享的网页，公开阅�
   assert.equal(JSON.parse(f.received[2].text).wechatId,'member2');
   const history = JSON.parse(String(await f.tool('history', { ref })));
   assert.equal(history.messages[2].内容, address);
-  const path = { id: history.messages[1].文章消息ID };
+  const path = { id: history.messages[1].ref };
   const req = { ref, operation:'getMessageArticle', path };
   assert.match(String(await f.tool('native', req)), /模拟公众号文章正文/);
-  assert.match(String(await f.tool('native', { ...req, operation:'getMessage' })),/article-card/);
+  assert.equal(JSON.parse(String(await f.tool('native', { ...req, operation:'getMessage' }))).data.id,path.id);
   await assert.rejects(f.tool('native', { ...req, operation:'listContacts' }));
   await assert.rejects(f.tool('native', { ...req, body: {} }));
   await assert.rejects(f.tool('native', { ...req, path: { ...path, extra: 1 } }));
@@ -104,7 +104,7 @@ test('历史文章绑定提问、会话、原网址和消息，分页时也检�
   f.incoming('unrelated','alice',{body:'另一条消息'});
   await until(()=>f.received.length===3);
   const ref=f.ref(1);
-  const path={ id:'long-article' };
+  const path={ id:f.ref(0) };
   const input={ ref, path, operation:'getMessageArticle' };
   await f.tool('history',{ref});
   await assert.rejects(f.tool('native',{ ...input,ref:f.ref(2) }));

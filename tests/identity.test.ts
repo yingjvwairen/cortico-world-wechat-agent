@@ -49,7 +49,7 @@ test('群内未接入的发言人仍保留账号，实时转发与历史查询�
   assert.deepEqual(who.map(e=>e.wechatId),['other',null,null,null]);
   assert.equal(who[0].已接入好友,undefined);
   const history=JSON.parse(String(await f.tool('history',{ref:f.ref(0)})));
-  const byId=Object.fromEntries(history.messages.map((m:any)=>[m.消息ID,m.wechatId]));
-  assert.deepEqual(byId,{unknown:null,notice:null,quoted:'other'});
+  const byId=Object.fromEntries(history.messages.map((m:any)=>[m.ref,m.wechatId]));
+  assert.deepEqual(byId,{[f.ref(2)]:null,[f.ref(1)]:null,[f.ref(0)]:'other'});
   assert.equal(f.sent.length,0);
 });

@@ -1,5 +1,6 @@
 import { Outbox, finished, hash, type Delivery } from './outbox.ts';
 import { stable } from './native-ops.ts';
+import { MessageRefs, messageKey, type MessageTarget } from './message-refs.ts';
 import { messageIntent } from './outgoing.ts';
 import { GroupMembers, memberFilter, memberIds } from './group-members.ts';
 import { Timeline } from './timeline.ts';
@@ -11,7 +12,7 @@ import type { BlobInput, EventEnvelope } from 'cortico/core/types.ts';
 import { Media, labels, mediaKind, normalizeReceipt, type ChatHost } from './media.ts';
 import type { Speech } from './av.ts';
 import { Calls } from './calls.ts';
-import { linkFields, ThreadHistory } from './history.ts';
+import { articleFingerprint, linkFields, ThreadHistory } from './history.ts';
 import { packetInfo, packetResult, packetUnknown } from './red-packets.ts';
 import { SocialTools } from './social.ts';
 import { NativeClient, NativeError, messageAuthor, personId, segment, senderKey, type Account, type Contact, type Group, type Message,
@@ -24,17 +25,11 @@ interface Grant {
   after: string;
 }
 
-interface ReplySource {
-  ref: string;
-  threadId: string;
-  messageId: string;
-  serverId: string | null;
+interface ReplySource extends MessageTarget {
   createdAt: number;
-  recalled?: boolean;
   replyAllowed: boolean;
   packet?: { sender: string; openable: boolean; attempted?: boolean };
   handles?: string[];
-  attachmentHashes?: string[];
   pendingMedia?: { cursor: string; createdAt: string };
 }
 
@@ -81,6 +76,7 @@ export class ChatSession {
   private readonly dialed = new Set<string>();
   private readonly media: Media;
   private readonly historyReader: ThreadHistory;
+  private readonly refs: MessageRefs;
   readonly calls: Calls;
   private readonly social: SocialTools;
   private readonly activeMedia = new Set<string>();
@@ -105,7 +101,6 @@ export class ChatSession {
   ) {
     if (!account.authenticated || !account.ownUsername) throw new Error('等待微信确认账号。');
     this.prefix = '/accounts/' + segment(account.id);
-    this.historyReader = new ThreadHistory(api, this.prefix, account.id);
     this.media = new Media(api, account.id, speech, host);
     this.social = new SocialTools(api, account.id);
     const binding = hash([serverId, account.id, account.ownUsername]);
@@ -119,9 +114,11 @@ export class ChatSession {
         !Array.isArray(saved.grants) || !Array.isArray(saved.sources) || typeof saved.send !== 'boolean' ||
         !Array.isArray(saved.deliveries) || saved.deliveries.some(r=>!r?.attempt || !r.ref || !r.threadId)) throw new Error('微信同步记录无效，请核对数据目录。');
     this.state = saved;
+    this.refs = new MessageRefs(binding,()=>this.state.sources);
+    this.historyReader = new ThreadHistory(api, this.prefix, account.id, this.refs);
     for (const id of saved.socialJobs ?? []) this.socialJobs.add(id);
-    this.outbox = new Outbox(api, account.id, saved.deliveries, this.signal, () => this.save(this.state), () => this.timeline.changed());
     this.timeline = new Timeline(api, account.id, () => this.changing ? [] : this.state.grants, this.signal);
+    this.outbox = new Outbox(api, account.id, saved.deliveries, this.signal, () => this.save(this.state), thread => this.timeline.changed(thread));
     this.members = new GroupMembers(api, account.id, account.ownUsername);
     this.calls = new Calls(api, account.id, () => this.state.send ? this.state.grants : [], host, speech, petPort,
       (peer,sender) => this.chatContext(peer,sender), this.members);
@@ -155,7 +152,7 @@ export class ChatSession {
     return {
       binding, send, grants: grants.map(({ id, name, kind }) => ({ id, name, kind })),
       received: this.received, problem: this.problem, expired: this.expired,
-      lastReceipt: this.outbox.lastReceipt?.text ?? '', pending: pending.length, timelineVersion:this.timeline.version,
+      lastReceipt: this.outbox.lastReceipt?.text ?? '', pending: pending.length,
       outstanding: pending.map(row => {
         const a=row.attempt;
         const dest=row.threadId;
@@ -174,6 +171,8 @@ export class ChatSession {
 
   private get signal() { return this.controller.signal; }
 
+  get timelineVersions() { return this.timeline.versions; }
+
   async records(method:string, args:unknown[]) {
     const [binding,thread,search,cursor,ref]=args;
     const check=()=>{
@@ -181,7 +180,7 @@ export class ChatSession {
       if (this.changing || binding!==this.state.binding) throw new Error('账号已变化，请刷新会话。');
     };
     check();
-    if (method==='conversations') return this.timeline.conversations();
+    if (method==='conversations') return this.timeline.conversations(thread);
     if(method!=='messages') throw new Error('未知记录操作。');
     const row = this.outbox.find(ref);
     if (ref != null && (!row || !row.messageId || row.threadId !== thread || finished(row.attempt.state) ||
@@ -211,7 +210,7 @@ export class ChatSession {
     this.wechatTurn = false;
     this.dialed.clear();
     this.turn = randomUUID();
-    this.historyReader.endTurn();
+    this.refs.endTurn();
     this.social.endTurn();
   }
 
@@ -261,7 +260,9 @@ export class ChatSession {
 
   async nativeOperation(raw: unknown, args: Record<string, unknown>, signal: AbortSignal, invocation?: string) {
     if (raw !== undefined && (typeof raw !== 'string' || !raw)) throw new Error('请提供有效的本轮编号。');
-    const ref = typeof raw === 'string' ? raw : 'self-' + this.turn;
+    const origin = typeof raw==='string' ? this.source(raw) : undefined;
+    const ref = origin?.ref ?? 'self-' + this.turn;
+    const turn=this.turn;
     if (this.changing || this.expired) throw new Error('请先核对微信连接与聊天范围。');
     return this.social.invoke(ref, args, signal, {
       account: () => this.localAccount(signal),
@@ -273,29 +274,33 @@ export class ChatSession {
         this.save({...this.state,socialJobs:[...this.socialJobs]});
       },
       send: (body, check) => this.sendNative(ref, body, check, signal, invocation),
-      inHistory: id => !!this.historyReader.article(ref, id),
-      article: async (id) => {
-        const source = this.source(ref);
-        const card = id === undefined ? undefined : this.historyReader.article(ref, id);
-        const check = () => {
-          signal.throwIfAborted();
-          if (this.changing || this.source(ref) !== source) throw new Error('消息来源已变化。');
-          if (id !== undefined && (!card || card.thread !== source.threadId || card !== this.historyReader.article(ref, id) ||
-              this.state.sources.some(row => row.threadId === source.threadId && row.messageId === id && row.recalled))) {
-            throw new Error('文章已撤回或来源变化，请重新查看本聊天历史。');
-          }
-        };
-        check();
-        const msg = await this.readMessage(id ?? source.messageId, source.threadId, signal);
-        check();
-        if (msg.recall || (card ? !this.historyReader.matchesArticle(ref, msg)
-            : msg.direction !== 'incoming' || msg.serverId !== source.serverId)) throw new Error('文章来源已变化。');
-        const kind = linkFields(msg).链接类型;
-        if (kind === '文本网址' || kind === '网页分享卡片') {
-          throw new Error('此消息是普通网址。阅读公开内容可直接使用浏览器。');
+      labelMessages: messages=>{
+        if(turn!==this.turn)throw new Error('本轮已经结束，请重新查阅。');
+        if(origin)this.checkSource(origin);
+        const keys=new Map<string,string>();
+        for(const msg of messages){
+          if (!msg?.id || msg.accountId!==this.account.id || msg.recall ||
+              (origin && origin.threadId!==msg.threadId) ||
+              !this.state.grants.some(p=>p.id===msg.threadId)) continue;
+          keys.set(msg.id,this.refs.remember(origin?.ref,msg,articleFingerprint(msg)));
         }
-        if (msg.type !== 49) throw new Error('此编号没有公众号文章卡片。提到之前的链接时，先查原聊天历史。');
-        return { id: msg.id, check };
+        return new Map([...keys].map(([id,key])=>[id,this.refs.short(key)]));
+      },
+      resolveMessage: async value => {
+        const target=this.refs.target(value,origin?.ref,origin?.threadId);
+        const check=()=>this.checkTarget(value,target,origin);
+        await this.checkedMessage(target,check,signal);
+        return {id:target.messageId, check};
+      },
+      article: async (value) => {
+        const target=value===undefined ? origin : this.refs.target(value,origin?.ref,origin?.threadId,true);
+        if (!target) throw new Error('请指定公众号卡片的 ref，或从本次历史查询中选择一条消息。');
+        const check=()=>value===undefined ? this.checkSource(target) : this.checkTarget(value,target,origin,true);
+        const msg=await this.checkedMessage(target,check,signal);
+        const kind=linkFields(msg).链接类型;
+        if (kind==='文本网址' || kind==='网页分享卡片') throw new Error('此消息是普通网址。阅读公开内容可直接使用浏览器。');
+        if (kind!=='公众号文章卡片') throw new Error('此编号没有公众号文章卡片。提到之前的链接时，先查原聊天历史。');
+        return {id:msg.id, check, label:this.refs.short(target.ref)};
       },
       stage: (handle, name) => {
         const allowed = new Set(this.state.sources.find(row => row.ref === ref && !row.recalled)?.handles);
@@ -378,8 +383,8 @@ export class ChatSession {
         cursor:restart ? boundary.nextCursor : this.state.cursor });
       this.expired = false;
       this.selectionEpoch++;
-      this.timeline.reset();
-      this.historyReader.endTurn();
+      this.timeline.reset(ids);
+      this.refs.endTurn();
       this.social.endTurn();
       this.problem = '';
       this.start();
@@ -457,11 +462,12 @@ export class ChatSession {
     if (event.kind === 'friend_request.updated' && (!data.accountId || data.accountId === this.account.id)) {
       await this.friendEvent(event);
     }
-    const grant = this.state.grants.find(g => g.id === data.threadId);
+    const grant = (!data.accountId || data.accountId === this.account.id) &&
+      this.state.grants.find(g => g.id === data.threadId);
     if (grant && BigInt(cursor) > BigInt(grant.after)) {
-      if (event.kind.startsWith('message.')) this.timeline.changed();
+      if (event.kind.startsWith('message.')) this.timeline.changed(grant.id);
       if (event.kind === 'message.recalled') {
-        this.historyReader.forgetArticle(grant.id, data.messageId, data.serverId);
+        this.refs.forget(grant.id, data.messageId, data.serverId);
         const original = this.state.sources.find(row => row.threadId === grant.id &&
           (data.messageId ? row.messageId === data.messageId : row.serverId && row.serverId === data.serverId));
         if (original) {
@@ -470,7 +476,7 @@ export class ChatSession {
           this.save(this.state);
         }
         if (data.origin === 'live' || original) {
-          await this.emit(grant, event, 'recall', { 提醒: '消息已撤回，勿再使用原文。', 撤回编号: original?.ref });
+          await this.emit(grant, event, 'recall', { 提醒: '消息已撤回，勿再使用原文。', 撤回编号: original && this.refs.short(original.ref) });
         }
       } else if (data.messageId && data.origin === 'live' &&
           ((event.kind === 'message.committed' && data.direction === 'incoming') ||
@@ -487,7 +493,7 @@ export class ChatSession {
   }
 
   private async incoming(grant: Grant, event: WechatEvent, id: string) {
-    const ref = hash([this.state.binding, grant.id, id]).slice(0, 24);
+    const ref = messageKey(this.state.binding,grant.id,id);
     if (this.state.sources.some(row => row.ref === ref)) return;
     let msg: Message;
     try {
@@ -502,7 +508,7 @@ export class ChatSession {
     if (!this.state.grants.includes(grant) || this.signal.aborted) return;
     const source: ReplySource = {
       ref, threadId: grant.id, messageId: id, serverId: msg.serverId, createdAt: Date.now(),
-      replyAllowed: this.state.send,
+      replyAllowed: this.state.send, article:articleFingerprint(msg),
     };
     if (mediaKind(msg)) {
       // Persist before downloading. A slow attachment must not stall the event stream or a recall.
@@ -578,7 +584,7 @@ export class ChatSession {
     const callRef = this.calls.videoRefFor(grant.id, Date.parse(event.createdAt));
     const speaker = messageAuthor(msg,grant.kind==='group');
     const fields = {
-      发送者: printable(name), wechatId:speaker ?? null, 回复编号: source.ref,
+      发送者: printable(name), wechatId:speaker ?? null, ref: this.refs.short(source.ref),
       ...(msg.summary?.kind==='pat' && {拍一拍来源:personId(sender)}),
       内容: body.length > 6000 ? body.slice(0, 6000).replace(/[\uD800-\uDBFF]$/, '') : body,
       ...linkFields(msg),
@@ -610,7 +616,34 @@ export class ChatSession {
     }, { trigger: immediate ? 'flush' : 'debounce' });
   }
 
-  private source(ref: string) {
+  private checkSource(row:MessageTarget) {
+    if(this.changing || this.source(row.ref)!==row)throw new Error('消息来源已变化。');
+  }
+
+  private checkTarget(value:string, row:MessageTarget, origin?:ReplySource, historyOnly=false) {
+    this.signal.throwIfAborted();
+    if(origin)this.checkSource(origin);
+    if(this.changing || !this.state.grants.some(p=>p.id===row.threadId) ||
+       this.refs.target(value,origin?.ref,row.threadId,historyOnly)!==row ||
+       this.state.sources.some(s=>s.threadId===row.threadId && s.messageId===row.messageId && s.recalled)) {
+      throw new Error('消息已撤回或来源已变化。');
+    }
+  }
+
+  private async checkedMessage(row:MessageTarget,check:()=>void,signal:AbortSignal) {
+    check();
+    const msg=await this.readMessage(row.messageId,row.threadId,signal);
+    check();
+    if(msg.recall || msg.serverId!==row.serverId ||
+       (row.article && row.article!==articleFingerprint(msg)) ||
+       ('replyAllowed' in row && msg.direction!=='incoming')) {
+      throw new Error('原消息已撤回或内容已变化。');
+    }
+    return msg;
+  }
+
+  private source(value: string) {
+    const ref=this.refs.expand(value);
     const source = this.state.sources.find(row => row.ref === ref);
     if (!source || source.recalled || !this.state.grants.some(grant => grant.id === source.threadId)) {
       throw new Error('消息已撤回、超出最近记录或聊天已移除。');
@@ -623,35 +656,42 @@ export class ChatSession {
     const source = typeof raw === 'string' ? this.source(raw) : undefined;
     if ((source && chat !== undefined) || (raw !== undefined && !source)) throw new Error('聊天历史只能选择一个来源。');
     const grant = source ? this.state.grants.find(g => g.id === source.threadId)! : this.target(chat);
-    const ref = source?.ref ?? hash([this.state.binding, 'read', grant.id]);
+    const ref = source?.ref;
+    const turn = this.turn;
+    const epoch = this.selectionEpoch;
     return this.historyReader.read({
       ref, thread: grant.id, group:grant.kind==='group', text: messageText,
       check: () => {
         this.signal.throwIfAborted();
-        if ((source && this.source(ref) !== source) || !this.state.grants.includes(grant)) throw new Error('消息来源已变化。');
+        if (turn!==this.turn || epoch!==this.selectionEpoch || (source && this.source(source.ref)!==source) ||
+            !this.state.grants.includes(grant)) throw new Error('消息来源已变化。');
       },
       recalled: m => this.state.sources.some(s => s.threadId === grant.id && s.messageId === m.id && s.recalled),
     }, rest, signal);
   }
 
-  async attachment(ref: string, signal: AbortSignal) {
-    const source = this.source(ref);
-    const msg = await this.readMessage(source.messageId, source.threadId, signal);
-    const kind = mediaKind(msg);
-    if (!kind || msg.recall || msg.direction !== 'incoming') throw new Error('该消息没有可读取的附件。');
-    const { blobs } = await this.media.receive(msg, kind, signal);
-    const fresh = await this.readMessage(source.messageId, source.threadId, signal);
-    this.signal.throwIfAborted();
-    if (fresh.recall || fresh.serverId !== source.serverId || this.source(ref) !== source) throw new Error('原消息已失效。');
-    source.attachmentHashes = blobs.flatMap(b => 'bytes' in b ? [createHash('sha256').update(b.bytes).digest('hex')] : []);
-    this.save(this.state);
+  async attachment(ref:unknown, messageRef:unknown, signal:AbortSignal) {
+    if(ref!==undefined && typeof ref!=='string' || messageRef!==undefined && typeof messageRef!=='string') {
+      throw new Error('请提供有效的消息短引用。');
+    }
+    const origin=ref===undefined ? undefined : this.source(ref);
+    const target=messageRef===undefined ? origin : this.refs.target(messageRef,origin?.ref,origin?.threadId);
+    if(!target)throw new Error('请选择要读取的附件消息。');
+    const check=()=>messageRef===undefined ? this.checkSource(target) : this.checkTarget(messageRef,target,origin);
+    const msg=await this.checkedMessage(target,check,signal);
+    const kind=mediaKind(msg);
+    if (!kind || msg.direction !== 'incoming') throw new Error('该消息没有可读取的附件。');
+    const {blobs}=await this.media.receive(msg,kind,signal);
+    await this.checkedMessage(target,check,signal);
+    target.attachmentHashes=blobs.flatMap(b=>'bytes' in b ? [createHash('sha256').update(b.bytes).digest('hex')] : []);
+    if('replyAllowed' in target)this.save(this.state);
     return { text: '已取得这条消息的附件。', blobs };
   }
 
   async redPacket(ref: string, action: 'inspect' | 'open', signal: AbortSignal) {
     const source = this.source(ref);
     const packet = source.packet;
-    if (!packet) throw new Error('请使用本账号收到的普通微信红包原消息编号。');
+    if (!packet) throw new Error('请使用本账号收到的普通微信红包的 ref。');
     const check = () => {
       signal.throwIfAborted();
       if (this.changing || this.source(ref) !== source) throw new Error('红包消息来源已变化。');
@@ -684,7 +724,7 @@ export class ChatSession {
   }
 
   private async resolveContact(ref: unknown, chat: unknown, signal: AbortSignal) {
-    if (ref !== undefined && typeof ref !== 'string') throw new Error('请使用当前消息的回复编号。');
+    if (ref !== undefined && typeof ref !== 'string') throw new Error('请使用当前消息的短引用 ref。');
     const source = typeof ref === 'string' ? this.source(ref) : undefined;
     const destination = source?.threadId;
     const target = chat === undefined && source ? this.state.grants.find(p => p.id === destination) : this.target(chat);
@@ -703,8 +743,8 @@ export class ChatSession {
   async dial(args: Record<string, unknown>, signal: AbortSignal) {
     const { ref, chat, kind, invitees } = args;
     if (kind !== 'voice' && kind !== 'video') throw new Error('请指定语音或视频通话。');
-    const { target, validate } = await this.resolveContact(ref, chat, signal);
-    const action = hash([ref ?? this.turn, target.id, kind, Array.isArray(invitees) ? [...invitees].sort() : null]);
+    const { target, source, validate } = await this.resolveContact(ref, chat, signal);
+    const action = hash([source?.ref ?? this.turn, target.id, kind, Array.isArray(invitees) ? [...invitees].sort() : null]);
     const check = () => {
       validate();
       if (this.dialed.has(action)) throw new Error('同一请求已经呼叫过该对象，请勿重复拨号。');
@@ -794,7 +834,7 @@ export class ChatSession {
 
   async stickers(ref: unknown, signal: AbortSignal) {
     if (ref === undefined && this.state.send) return JSON.stringify((await this.media.saved(signal)).slice(0, 80));
-    if (typeof ref !== 'string') throw new Error('请使用原微信消息的回复编号。');
+    if (typeof ref !== 'string') throw new Error('请使用原微信消息的短引用 ref。');
     const source = this.source(ref);
     if (!this.state.send || !source.replyAllowed) throw new Error('微信回复已关闭。');
     const list = await this.media.saved(signal);
@@ -833,7 +873,7 @@ export class ChatSession {
       const blob = this.host.blob?.(media.handle);
       if (blob) {
         const digest = createHash('sha256').update(blob.bytes).digest('hex');
-        if (localSources.some(row => row.attachmentHashes?.includes(digest))) handles.add(media.handle);
+        if (localSources.some(row => row.attachmentHashes?.includes(digest)) || this.refs.hasAttachment(threadId,digest)) handles.add(media.handle);
       }
     }
     return handles;
@@ -847,9 +887,19 @@ export class ChatSession {
 
   async send(args: Record<string,unknown>, signal: AbortSignal, invocation?: string) {
     if (!this.state.send) throw new Error('微信回复已关闭。');
-    const m = messageIntent(args);
     const { target, source, validate } = await this.resolveContact(args.ref, args.chat, signal);
     const threadId = target.id;
+    const card=args.kind==='pat' ? args.card as Record<string,unknown> | undefined : undefined;
+    const reference=args.quoteId ?? card?.referenceMessageId;
+    // Resolve before computing the send digest. Prefix length is not part of a send's identity.
+    const selected=typeof reference==='string' ? this.refs.target(reference,source?.ref,threadId) : undefined;
+    const payload=selected && args.quoteId!==undefined ? {...args,quoteId:selected.messageId}
+      : selected && card ? {...args,card:{...card,referenceMessageId:selected.messageId}} : args;
+    const m=messageIntent(payload);
+    const check=()=>{
+      validate();
+      if(selected)this.checkTarget(reference as string,selected,source);
+    };
     const group = target.kind === 'group';
     const same = source?.threadId === threadId;
     if (m.ids && !group) throw new Error('只有群聊文字才能 @ 群成员。');
@@ -857,7 +907,7 @@ export class ChatSession {
     if (m.kind === 'group_note' && !group) throw new Error('群接龙只能发到群聊。');
     return this.outbox.send({
       threadId, sourceRef: source?.ref, messageId: same ? source.messageId : undefined,
-      invocation, turn:this.turn, digest:m.digest, validate,
+      invocation, turn:this.turn, digest:m.digest, validate:check,
       prepare: async () => {
         const content: Record<string,unknown> = m.media ? await this.media.prepare(m.media,
           this.allowedHandles(threadId,m.media),signal) : { ...m.body };
@@ -866,7 +916,7 @@ export class ChatSession {
           const ids = memberIds([content.userId],1);
           if (group) await this.members.verify(threadId,ids,signal);
           else if (content.userId !== threadId) throw new Error('只能拍当前好友。');
-          if (content.referenceMessageId) await this.readMessage(String(content.referenceMessageId),threadId,signal);
+          if (selected) await this.checkedMessage(selected,check,signal);
         }
         if (source) {
           const original = await this.readMessage(source.messageId,source.threadId,signal);
@@ -875,7 +925,11 @@ export class ChatSession {
           }
         }
         const quoteId = m.quote ? source!.messageId : m.quoteId;
-        if (quoteId) content.quote = await this.quote(threadId, quoteId, signal);
+        if (quoteId) {
+          const quote=await this.quote(threadId,quoteId,signal);
+          if(selected && quote.serverId!==selected.serverId)throw new Error('选中的消息已变化，请重新查阅。');
+          content.quote=quote;
+        }
         await this.verifyAccount(signal);
         return {threadId,...content};
       },

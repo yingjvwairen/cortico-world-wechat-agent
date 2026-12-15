@@ -11,12 +11,12 @@ export const sendTool: Omit<ToolDef, 'handler'> = {
   name: 'wechatagent_send', tags: ['speak'],
   description: '给已接入的聊天发送一条消息。回复用 ref，自主联系用 chat，可连续调用，每次一条。文字可引用和 @。已发出或结果不明时不要重发。卡片字段用能力目录查询 createSend。',
   parameters: { type:'object', additionalProperties:false, properties:{
-    ref:{type:'string', description:'微信原消息的回复编号。回应原消息时提供，主动联系使用目标 chat。'},
+    ref:{type:'string', description:'微信原消息的短引用 ref。回应原消息时提供，主动联系使用目标 chat。'},
     chat:{type:'string', description:'目标唯一名称或聊天编号，自主发起时必填。'},
     kind:{type:'string', enum:supported, description:'默认 text。'},
     text:{type:'string', description:'正文。voice 可合成语音，file 可生成文本文件。'},
     quote:{type:'boolean', description:'原生引用 ref 的原消息，仅限同聊天文字。'},
-    quoteId:{type:'string', description:'改为引用本聊天历史中的消息ID，不能用作授权。'},
+    quoteId:{type:'string', description:'选用同一聊天的目标消息 ref 作为引用对象，保留提问消息的 ref。'},
     mentions:{type:'array',items:{type:'string'},description:'本群需 @ 的成员编号，微信会添加名字。'},
     positions:{type:'array',description:'可选，指定正文里的 @ 位置，按微信 UTF-16 协议。',items:{
       type:'object',required:['start','end','index'],additionalProperties:false,

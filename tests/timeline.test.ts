@@ -69,14 +69,16 @@ test('未知回执可定位到较早的准确提问，停止提醒不伪造成�
   f.native.state = 'needs_review';
   f.incoming('question');
   await until(() => f.received.length === 1);
-  const ref = f.ref();
-  await f.reply(ref);
+  const eventRef = f.ref();
+  await f.reply(eventRef);
   for (let i = 0; i < 82; i++) f.messages.set(String(i), sample(String(i), { body:'同样的内容' }));
   const result = await f.invoke('receipts', binding);
   assert.equal(result.pending, 1);
   assert.equal(result.receiptReport.review, 1);
   assert.equal(result.outstanding[0].name, '青禾');
   assert.equal(result.outstanding[0].canLocate, true);
+  const ref=result.outstanding[0].ref;
+  assert.ok(ref.startsWith(eventRef) && ref.length===24);
   assert.equal((await calls('state')).outstanding[0].ref, ref);
   await assert.rejects(calls('messages', binding, 'room@chatroom', '', null, ref));
   const target = await calls('messages', binding, 'alice', '', null, ref);
@@ -98,7 +100,7 @@ test('未知回执可定位到较早的准确提问，停止提醒不伪造成�
   await f.world.start(f.host);
   await f.phase('online');
   assert.equal((await f.invoke('state')).pending, 0);
-  await f.reply(ref).catch(() => {});
+  await f.reply(eventRef).catch(() => {});
   assert.equal(f.sent.length, 1);
 });
 
@@ -110,8 +112,8 @@ test('停止提醒后，迟到的回执仍更新原记录，不再显示在账�
   await until(() => f.received.length === 1);
   const ref = f.ref();
   await f.reply(ref);
-  await f.invoke('receipts', binding);
-  await f.invoke('acknowledge', binding, ref);
+  const {outstanding} = await f.invoke('receipts', binding);
+  await f.invoke('acknowledge', binding, outstanding[0].ref);
   f.push({ id: 'wx-test', accountId: 'test', destination: 'alice', state: 'accepted' }, 'send.updated');
   f.incoming('marker');
   await until(() => f.received.length === 2);
@@ -143,4 +145,52 @@ test('查询问题和微信处理中分别报告，错配不认领，收到有�
   assert.equal(accepted.pending, 0);
   assert.equal(accepted.receiptReport.accepted, 1);
   assert.equal(f.sent.length, 1);
+});
+
+test('会话版本各自独立，消息修改、撤回与删除无需改变末条预览', async t=>{
+  const f=await fixture(t);
+  const {binding}=await f.grant(['alice','other'],false);
+  const calls=panel(f);
+  const versions=async()=> (await calls('state')).timelineVersions;
+  f.messages.set('first',sample('first'));
+  f.messages.set('last',sample('last'));
+  const preview=await calls('conversations',binding,['alice']);
+  const original=await versions();
+  for(const kind of ['message.updated','message.recalled','message.deleted']){
+    const before=await versions();
+    f.push({threadId:'alice',messageId:'first',origin:'catchup'},kind);
+    let after=await versions();
+    for(let i=0; i<100 && after.alice===before.alice; i++){
+      await new Promise(resolve=>setTimeout(resolve,10));
+      after=await versions();
+    }
+    assert.ok(after.alice>before.alice);
+    assert.equal(after.other,original.other);
+  }
+  assert.deepEqual(await calls('conversations',binding,['alice']),preview);
+  assert.deepEqual(preview.map((p:any)=>p.id),['alice']);
+  assert.deepEqual(await calls('conversations',binding,['service']),[]);
+  assert.equal(f.sent.length,0);
+  assert.equal(f.received.length,0);
+});
+
+test('登录账号、移除和回执的版本变更不污染其他聊天', async t=>{
+  const f=await fixture(t);
+  const {binding}=await f.grant(['alice','other']);
+  const calls=panel(f);
+  const versions=async()=> (await calls('state')).timelineVersions;
+  const first=await versions();
+  f.push({threadId:'other',accountId:'foreign'},'message.updated');
+  f.incoming('hello');
+  await until(()=>f.received.length===1);
+  const before=await versions();
+  assert.equal(before.other,first.other);
+  assert.ok(before.alice>first.alice);
+  await f.reply(f.ref());
+  const after=await versions();
+  assert.ok(after.alice>before.alice);
+  assert.equal(after.other,before.other);
+  await f.grant(['other']);
+  assert.deepEqual(Object.keys(await versions()),['other']);
+  assert.deepEqual((await calls('conversations',binding,['alice','other'])).map((p:any)=>p.id),['other']);
 });
