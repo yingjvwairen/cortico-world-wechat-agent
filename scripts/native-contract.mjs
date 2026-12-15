@@ -53,7 +53,7 @@ const digest=createHash('sha256').update(source).digest('hex');
 const data='// Generated from agent-wechat v4.7.1 (MIT) by scripts/native-contract.mjs. Input SHA256 '+digest+'\n'+
   section('nativeRoutes',routes)+section('nativeTypes',definitions);
 const docs=['# 微信原生接口清单','', '按 agent-wechat 4.7.1 的 OpenAPI 文件生成。每行是一个 HTTP 方法和路径组合。','',
-  '「工具」供已核验的管理员通过微信任务调用。「内置」由登录、消息、通话或红包流程处理。「本机」仅供本机服务维护，聊天模型没有调用入口。',
+  '「工具」由原生工具分发，由桌宠结合来源和记忆判断。「内置」由专用流程处理。「本机」仅供本机服务维护。详见[使用范围与能力审查](capabilities.md)。',
   '', '| 操作 | 分类 | 入口 | 方法和路径 |', '| --- | --- | --- | --- |'];
 const labels={action:'工具',builtIn:'内置',local:'本机'};
 for (const [id,r] of Object.entries(routes)) docs.push('| '+id+' | '+r.category+' | '+labels[r.mode]+' | '+r.method+' '+r.path+' |');

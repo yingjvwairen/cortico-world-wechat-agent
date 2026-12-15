@@ -172,8 +172,8 @@ function receiptsView(ctx,host,recheck,receipt,meta,run) {
     if(s.binding!==binding){binding=s.binding;lastKey='';result.textContent='';}
     const items=s.outstanding || [];
     const unknown=items.filter(i=>i.review).length;
-    receipt.textContent=s.pending ? (unknown ? unknown+' 条回复需人工核对'+(s.pending>unknown?' · '+(s.pending-unknown)+' 条处理中':'') :
-      s.pending+' 条回复等待微信确认') : s.lastReceipt;
+    receipt.textContent=s.pending ? (unknown ? unknown+' 条消息需人工核对'+(s.pending>unknown?' · '+(s.pending-unknown)+' 条处理中':'') :
+      s.pending+' 条消息等待微信确认') : s.lastReceipt;
     recheck.hidden=!s.pending;
     meta.hidden=!s.pending && !s.lastReceipt;
     recheck.textContent='核对回执';
@@ -220,7 +220,7 @@ function receiptsView(ctx,host,recheck,receipt,meta,run) {
         const done=button('停止提醒');
         done.title='仅在本机停止提示，不会重发或更改微信发送结果';
         done.onclick=async()=>{
-          const agreed=await ctx.ui.confirm({title:'停止这条回复的提醒？',
+          const agreed=await ctx.ui.confirm({title:'停止这条消息的提醒？',
             body:item.name+' · '+timeText(item.time,'full')+'。只在本机关闭提醒，实际结果仍未知，不会重新发送。'});
           if(agreed && binding===s.binding && !ctx.signal.aborted)run('acknowledge',[s.binding,item.ref]);
         };
@@ -350,13 +350,14 @@ function conversationPanel(ctx, shell, run) {
     }
   }
 
-  async function chooseMembers(peer, kind, label) {
+  async function chooseMembers(peer, kind, label, callRef) {
     closePicker();
-    const state = { chat: peer.id, binding: status.binding, kind, label, search: !searchRow.hidden, top: scroll.scrollTop };
+    const state = { chat: peer.id, binding: status.binding, kind, label, callRef, search: !searchRow.hidden, top: scroll.scrollTop };
     picking = state;
-    const valid = () => picking === state && !ctx.signal.aborted && selected === state.chat && state.binding === status.binding;
+    const valid = () => picking === state && !ctx.signal.aborted && selected === state.chat && state.binding === status.binding &&
+      (callRef ? status.active?.ref === callRef && status.active.phase === 'connected' : !status.active && !status.incoming);
     const selectedIds = new Set();
-    const title = element('strong', '', '邀请成员参加' + label);
+    const title = element('strong', '', callRef ? '邀请成员加入当前通话' : '邀请成员参加' + label);
     const heading = element('div', 'wca-row');
     const count = element('span', 'wca-detail');
     count.setAttribute('role', 'status');
@@ -367,12 +368,13 @@ function conversationPanel(ctx, shell, run) {
     const buttons = element('div', 'wca-buttons');
     const cancel = button('取消');
     cancel.onclick = closePicker;
-    const dial = button('发起' + label, true);
+    const dial = button(callRef ? '发送邀请' : '发起' + label, true);
     dial.onclick = () => {
       if (!valid() || watching || dial.disabled) return;
       const ids = [...selectedIds];
       closePicker();
-      void run('dial', [state.chat, kind, state.binding, ids]);
+      if (callRef) void run('invite', [callRef, ids]);
+      else void run('dial', [state.chat, kind, state.binding, ids]);
     };
     const update = () => {
       count.textContent = '已选 ' + selectedIds.size + ' 人';
@@ -390,7 +392,8 @@ function conversationPanel(ctx, shell, run) {
     try {
       const page = await ctx.invoke('groupMembers', [state.binding, peer.id]);
       if (!valid()) return;
-      const entries = page.items.map(person => {
+      const busyIds = new Set(callRef ? status.active?.unavailable : []);
+      const entries = page.items.filter(p=>!busyIds.has(p.id)).map(person => {
         const row = element('label', 'wca-chat');
         const box = document.createElement('input');
         box.type = 'checkbox';
@@ -418,7 +421,7 @@ function conversationPanel(ctx, shell, run) {
           entry.row.hidden = !entry.key.includes(q);
           if (!entry.row.hidden) found++;
         }
-        info.textContent = !entries.length ? '本机还没有可邀请的群成员，请等待微信同步。' :
+        info.textContent = !entries.length ? (callRef ? '暂无可追加邀请的成员。' : '本机还没有可邀请的群成员，请等待微信同步。') :
           !found ? '未找到匹配的成员。' : page.partial ? '本机成员名单可能不完整。' : '';
         memberList.scrollTop = 0;
       };
@@ -436,11 +439,10 @@ function conversationPanel(ctx, shell, run) {
     const info=element('div','wca-identity');
     const name=element('h3','wca-title',p.name);
     name.title=p.name+' · '+p.id;
-    const peer=status.peers?.find(person=>person.id===p.id);
     const dialing=!!(status.active || status.incoming);
     const group=p.kind==='group';
     const note=!status.send?'仅接收':!status.speech?'请先配置语音识别':
-      (!peer?.voice && !peer?.video)?'未开启通话':group && status.conferenceCreate===false?'仅可加入群通话':'';
+      group && status.conferenceCreate===false?'仅可加入群通话':'';
     const subtitle=fmtType(p)+(note?' · '+note:'');
     info.append(name,element('span','wca-detail',subtitle));
     identity.replaceChildren(badge(p.name,group),info);
@@ -452,7 +454,16 @@ function conversationPanel(ctx, shell, run) {
     });
     toggle.setAttribute('aria-expanded',String(!searchRow.hidden));
     actions.append(toggle);
-    for(const type of ['voice','video']){
+    const canInvite = group && status.active?.threadId === selected &&
+      status.active.phase === 'connected' && status.conferenceInvite;
+    if (canInvite) {
+      const call = status.active;
+      actions.append(smallButton('group','邀请成员',()=>{
+        if (selected===p.id && !watching && status.active?.ref===call.ref) {
+          void chooseMembers(p,call.kind,'邀请成员',call.ref);
+        }
+      },true));
+    } else for(const type of ['voice','video']){
       const label=type==='voice'?'语音通话':'视频通话';
       const b=smallButton(type==='voice'?'phone':'video',label,()=>{
         if (selected!==p.id || watching || b.disabled) return;
@@ -461,15 +472,17 @@ function conversationPanel(ctx, shell, run) {
       },true);
       const available=group ? status.conferenceCreate && status.conferenceAudio &&
         (type==='voice' || status.conferenceVideo) : status[type]!==false;
-      const why=dialing?'当前已有通话或邀请':!status.send?'请先允许自动回复':!status.speech?'请先配置语音识别':
-        !peer?.[type]?'该聊天未开启'+label:!available?'微信组件暂不支持'+label:'';
+      const why=dialing?'当前已有通话或邀请':!status.send?'请先允许自主互动':!status.speech?'请先配置语音识别':
+        !available?'微信组件暂不支持'+label:'';
       b.disabled=!!why;
       if(why)b.title=why;
       else if(group)b.title='选择群成员发起'+label;
       else if(type==='video')b.title='视频通话 · 接通后默认显示桌宠';
       actions.append(b);
     }
-    if (picking && (dialing || !peer?.[picking.kind] || !status.send || !status.speech ||
+    if (picking?.callRef) {
+      if (!canInvite || picking.callRef!==status.active.ref) closePicker();
+    } else if (picking && (dialing || !status.send || !status.speech ||
         !status.conferenceCreate || !status.conferenceAudio || picking.kind==='video' && !status.conferenceVideo)) closePicker();
     paintNotice();
   }
@@ -699,8 +712,8 @@ function conversationPanel(ctx, shell, run) {
       }else {
         if (newEvents || (!refresh.disabled && Date.now()-lastCheck>45000))void loadList();
         if(noticesChanged)paintList();
-        const controlsChanged=noticesChanged || JSON.stringify([prev.peers,prev.speech,prev.voice,prev.video,prev.conferenceCreate,prev.conferenceAudio,prev.conferenceVideo,!!prev.active,!!prev.incoming])!==
-          JSON.stringify([s.peers,s.speech,s.voice,s.video,s.conferenceCreate,s.conferenceAudio,s.conferenceVideo,!!s.active,!!s.incoming]);
+        const controlsChanged=noticesChanged || JSON.stringify([prev.peers,prev.speech,prev.voice,prev.video,prev.conferenceCreate,prev.conferenceAudio,prev.conferenceVideo,prev.conferenceInvite,prev.active?.ref,prev.active?.phase,!!prev.incoming])!==
+          JSON.stringify([s.peers,s.speech,s.voice,s.video,s.conferenceCreate,s.conferenceAudio,s.conferenceVideo,s.conferenceInvite,s.active?.ref,s.active?.phase,!!s.incoming]);
         if(controlsChanged)paintHeader();
       }
     },
@@ -763,7 +776,7 @@ function mount(ctx) {
   const enabled = document.createElement('input');
   enabled.type = 'checkbox';
   enabled.setAttribute('role', 'switch');
-  auto.append(document.createTextNode('允许自动回复'), enabled);
+  auto.append(document.createTextNode('允许自主互动'), enabled);
   const save = button('保存', true);
   const hint = element('p', 'wca-detail');
   const meta = element('div', 'wca-meta');
@@ -858,7 +871,7 @@ function mount(ctx) {
     save.disabled = busy || (!dirty && !state?.expired);
     save.textContent = state?.expired ? '从现在接收' : dirty ? '保存' : '已保存';
     hint.textContent = !choices.size ? '勾选后，仅接收所选聊天的新消息。' :
-      enabled.checked ? '桌宠会自行判断何时回复。所选聊天和桌宠共用主对话。' :
+      enabled.checked ? '桌宠会结合对话和记忆自主行动，包括处理支付和选择通话画面。' :
         '只接收消息。所选聊天和桌宠共用主对话。';
   }
 
@@ -902,9 +915,10 @@ function mount(ctx) {
         if (chosenOnly) drawList();
       };
       const names = element('span', 'wca-names');
-      names.append(element('strong', '', row.name));
+      names.append(element('strong','',row.name));
       if (row.id !== row.name) names.append(element('small', '', row.id));
-      label.append(box, badge(row.name, row.kind === 'group'), names, element('span', 'wca-kind', row.kind === 'group' ? '群聊' : '好友'));
+      const group=row.kind==='group';
+      label.append(box, badge(row.name,group), names,element('span','wca-kind',group?'群聊':'好友'));
       nodes.push(label);
     }
     if (!nodes.length && state.contactSyncReady !== false) {
@@ -1221,12 +1235,10 @@ function mountCalls(ctx) {
   status.append(title, hint);
   heading.append(status);
   const sharing = element('section', 'wca-share');
-  const policy = element('section', 'wca-share');
-  policy.hidden = true;
   const preview = element('img', 'wca-preview');
   preview.alt = '本次通话外发画面预览';
   frame.append(preview);
-  box.append(heading, controls, error, frame, sharing, note, policy);
+  box.append(heading, controls, error, frame, sharing, note);
   const inbox = conversationPanel(ctx, box, run);
   let actionRevision = 0;
   ctx.root.append(box);
@@ -1265,12 +1277,10 @@ function mountCalls(ctx) {
     error.textContent = localError || s.error || '';
     if (key === signature) return;
     signature = key;
-    const contacts = s.peers?.filter(p => p.kind !== 'group') ?? [];
     controls.replaceChildren();
     sharing.replaceChildren();
     note.textContent = '';
-    sharing.hidden = policy.hidden = true;
-    policy.replaceChildren();
+    sharing.hidden = true;
     heading.classList.toggle('wca-online', a?.phase === 'connected');
     if (s.offline || !s.peers?.length) {
       title.textContent = s.offline ? '等待微信登录' : '还没有接入好友';
@@ -1285,8 +1295,8 @@ function mountCalls(ctx) {
         const group = invite.kind === 'group';
         const row = element('div', 'wca-buttons');
         row.append(element('strong', '', invite.name + ' · ' + (group ? '群聊' : invite.kind === 'video' ? '视频' : '语音')));
-        if (!group || invite.voice) row.append(control(group ? '加入语音' : '接听', 'answer', [invite.id], true));
-        if (group && s.conferenceVideo && invite.video) row.append(control('加入视频', 'answer', [invite.id, 'video']));
+        row.append(control(group ? '加入语音' : '接听', 'answer', [invite.id], true));
+        if (group && s.conferenceVideo) row.append(control('加入视频', 'answer', [invite.id, 'video']));
         row.append(control(group ? '忽略' : '拒绝', 'reject', [invite.id]));
         controls.append(row);
       }
@@ -1294,6 +1304,9 @@ function mountCalls(ctx) {
       title.textContent = a.name + ' · ' + kind + '通话';
       hint.textContent = callStates[a.phase] || a.phase;
       if (a.phase === 'connected') controls.append(control(a.mute ? '恢复说话' : '静音', 'mute', [a.ref, !a.mute]));
+      if (a.phase === 'connected' && a.kind === 'video') {
+        controls.append(control(a.videoOn === false ? '恢复发送画面' : '暂停发送画面', 'video', [a.ref, a.videoOn === false]));
+      }
       controls.append(control('挂断', 'end', [a.ref]));
       if (a.scene && a.phase === 'connected') {
         sharing.hidden = false;
@@ -1308,13 +1321,10 @@ function mountCalls(ctx) {
           draw(current);
           if (showPreview) void getPreview();
         };
-        panorama.append(element('strong', '', '正在展示 · ' + names), toggle);
+        panorama.append(element('strong', '', (a.videoOn === false ? '已暂停 · ' : '正在展示 · ') + names), toggle);
         const permits = element('div', 'wca-buttons');
-        if (a.canShare !== false || desktop) {
-          permits.append(control(desktop ? '停止共享桌面' : '允许共享桌面', 'allow', [a.ref, !desktop, a.camera]));
-        }
+        permits.append(control(desktop ? '停止共享桌面' : '允许共享桌面', 'allow', [a.ref, !desktop, a.camera]));
         if (a.camera) permits.append(control('停用摄像头', 'allow', [a.ref, desktop, '']));
-        else if (a.canShare === false) permits.append(element('p', 'wca-detail', '此好友或群聊未获电脑操作权限，不能共享桌面和摄像头。'));
         else if (availableCameras.length) {
           const devices = element('select', 'wca-search');
           devices.setAttribute('aria-label', '摄像头设备');
@@ -1326,48 +1336,9 @@ function mountCalls(ctx) {
           if (sourceNames[source]) show.append(control('展示' + sourceNames[source], 'show', [a.ref, source]));
         }
         sharing.append(panorama, permits, show);
-        note.textContent = '获电脑授权的在场好友可确认自己请求的画面。随时可在这里停止共享，挂断后自动收回。';
+        note.textContent = '由桌宠选择本次通话画面。' + (a.group ? '群内后来加入的成员也能看到。' : '') + '可在这里暂停画面或停止共享。';
       }
     }
-    for (const request of s.pendingChanges || []) {
-      const row = element('div', 'wca-approval');
-      const buttons = element('div', 'wca-buttons');
-      buttons.append(control('批准', 'decision', [s.binding, request.id, true], true),
-        control('拒绝', 'decision', [s.binding, request.id, false]));
-      row.append(element('strong', '', request.text),
-        element('small', 'wca-detail', request.target + ' · ' + new Date(request.expires).toLocaleTimeString() + ' 前有效'), buttons);
-      policy.append(row);
-    }
-    for (const draft of s.drafts ?? []) {
-      const peer = s.peers.find(p => p.id === draft.id);
-      if (!peer) continue;
-      const row = element('div', 'wca-approval');
-      row.append(element('strong', '', peer.name + ' · 核对授权记忆'),
-        element('small', 'wca-detail', peer.id + ' · ' + draft.file));
-      if (draft.error) row.append(element('p', 'wca-warning', draft.error));
-      else {
-        row.append(element('p', 'wca-detail', '笔记有改动。核对下面的完整授权范围，确认后新增内容才会生效。'),
-          element('pre', 'wca-terms', draft.text || '清空所有授权'),
-          control('确认采用', 'adopt', [s.binding, s.revision, draft.id, draft.digest]));
-      }
-      policy.append(row);
-    }
-    if (s.adminCount === 0 && contacts.length && !s.drafts?.length) {
-      const setup = element('details', 'wca-notes');
-      const select = element('select', 'wca-search');
-      select.setAttribute('aria-label','选择首位管理员');
-      select.add(new Option('请选择已接入的好友',''));
-      for (const peer of contacts) select.add(new Option(peer.name + ' · ' + peer.id, peer.id));
-      const assign = control('设为管理员','policy',()=>[s.binding,s.revision,select.value,'admin',true]);
-      assign.disabled=true;
-      select.onchange=()=>{assign.disabled=!select.value;};
-      setup.append(element('summary','','指定首位管理员'),
-        element('p','wca-detail','仅选择可信好友。管理员拥有全部权限，包括付款、操作电脑、管理微信账号和任免管理员。'),
-        select,assign);
-      if (s.reviewAdmin) setup.open = true;
-      policy.append(setup);
-    }
-    policy.hidden = !policy.childElementCount;
   }
   async function getPreview() {
     if (!showPreview || !current?.active?.scene || busy || ctx.signal.aborted) return;
@@ -1385,7 +1356,7 @@ function mountCalls(ctx) {
     actionRevision++;
     inbox.busy(true);
     localError = '';
-    controls.inert = sharing.inert = policy.inert = true;
+    controls.inert = sharing.inert = true;
     if (method === 'end' || method === 'allow') clearPreview();
     try {
       const result = await ctx.invoke(method, args);
@@ -1401,7 +1372,7 @@ function mountCalls(ctx) {
       if (current) draw(current);
       error.textContent = localError;
     } finally {
-      controls.inert = sharing.inert = policy.inert = false;
+      controls.inert = sharing.inert = false;
       busy = false;
       inbox.busy(false);
     }

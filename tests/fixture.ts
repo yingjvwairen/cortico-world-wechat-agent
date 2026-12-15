@@ -44,6 +44,9 @@ export async function fixture(t: TestContext, online = true) {
     outcome: 'done', lose: false, mismatch: false,
   };
   const receipts = new Map<string, object>();
+  const requests = new Map<string, {id:string;direction:string;actionable:boolean;version:string;updatedAt:number;isContact:boolean}>();
+  const requestReads: string[] = [];
+  const socialActions: {path:string;method:string;body:any;key?:string}[] = [];
   const streams = new Set<ServerResponse>();
   const events: WechatEvent[] = [];
   const after: string[] = [];
@@ -80,6 +83,24 @@ export async function fixture(t: TestContext, online = true) {
       return json({ id:'out', accountId:profile.id, kind:'logout',
         state:auth.result === 'confirmed' ? 'succeeded' : 'needs_review',
         result: { localCommitted:true, remoteOutcome:auth.result } });
+    }
+    if (path.startsWith('contact-requests') || path === 'moments' || path.startsWith('account-operations/social-')) {
+      const id = path.split('/')[1];
+      if (req.method === 'GET') {
+        if (path.startsWith('account-operations/social-')) return json({id,accountId:'test',kind:'moment_post',state:'succeeded'});
+        if (!id) return json({items:[...requests.values()]});
+        requestReads.push(id);
+        return requests.has(id) ? json(requests.get(id)) : json({},404);
+      }
+      let raw = '';
+      for await (const chunk of req) raw += chunk;
+      const body = raw && JSON.parse(raw);
+      socialActions.push({path,method:req.method!,body,key:req.headers['idempotency-key'] as string});
+      if (id && body.expectedVersion !== requests.get(id)?.version) return json({error:{code:'stale_contact_request'}},412);
+      if (id && req.method === 'POST' && !requests.get(id)?.actionable) return json({error:{code:'contact_request_not_actionable'}},409);
+      if (id && req.method === 'DELETE') { requests.delete(id); return json({deleted:true}); }
+      if (id) { const row = requests.get(id)!; row.isContact = true; row.actionable = false; }
+      return json({id:'social-'+socialActions.length, accountId:'test',kind:id?'accept_friend':'moment_post',state:'queued'},202);
     }
     if (path === 'threads') return json({ items: native.fresh ? [] : threads });
     if (path === 'contacts') {
@@ -216,7 +237,7 @@ export async function fixture(t: TestContext, online = true) {
       sent.push({ key, body });
       const receipt = { id: 'wx-test-' + sent.length, state: native.state, accountId: 'test',
         ...(body.kind ? { threadId: body.threadId, serverMessageId: '1000900' } :
-          { id: 'wx-test', destination: native.mismatched ? 'wrong' : body.threadId, serverId: '1000900' }) };
+          { id: sent.length === 1 ? 'wx-test' : 'wx-test-' + sent.length, destination: native.mismatched ? 'wrong' : body.threadId, serverId: '1000900' }) };
       receipts.set(key, receipt);
       if (native.loseResponse) return res.destroy();
       return json(receipt, 202);
@@ -293,16 +314,10 @@ export async function fixture(t: TestContext, online = true) {
     const { binding } = await invoke('list');
     return invoke('save', binding, ids, send);
   };
-  const tool = (name: string, args: object) => world.tools().find(t => t.name === 'wechatagent_' + name)!
-    .handler({ ...args }, { role: 'main' } as ToolCallContext);
-  const reply = (ref: string, text = '收到', quote = false) => tool('reply', { ref, text, quote });
-  // Simulate the model reading the tool receipt and answering in its own words.
-  const manageAndReply = async (args: { ref:string; [key:string]:unknown }) => {
-    const result = JSON.parse(String(await tool('call_settings', args)));
-    assert.equal(result.私聊通知,'尚未发送');
-    await reply(args.ref, '已核对。' + result.处理结果);
-  };
+  const tool = (name: string, args: object, callId?: string) => world.tools().find(t => t.name === 'wechatagent_' + name)!
+    .handler({ ...args }, { role: 'main', callId } as ToolCallContext);
+  const reply = (ref: string, text = '收到', quote = false) => tool('send', { ref, text, quote });
   const ref = (n = 0) => JSON.parse(received[n].text).回复编号 as string;
-  return { dir, account, accounts, auth, api, world, host, native, sent, after, received, streams, invoke, phase, grant, attachments, uploads, blobs, threads,
-    incoming, push, messages, pages, receipts, ref, reply, tool, packets, manageAndReply };
+  return { dir, account, accounts, auth, api, world, host, native, sent, requests, requestReads, socialActions, after, received, streams, invoke, phase, grant, attachments, uploads, blobs, threads,
+    incoming, push, messages, pages, receipts, ref, reply, tool, packets };
 }

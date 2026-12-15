@@ -20,9 +20,9 @@ test('按群读取同名成员并排除本人，文字、引用和原生 @ 一�
   await assert.rejects(calls('groupMembers',binding,'alice'));
   const args = { ref, text:'明天见', quote:true, mentions:['member','fish2'] };
   f.native.loseResponse = true;
-  await f.tool('reply', args);
-  await f.tool('reply', args);
-  await assert.rejects(f.tool('reply', {...args,mentions:['member']}), /已经提交过/);
+  await f.tool('send', args, 'same-request');
+  await f.tool('send', args, 'same-request');
+  await assert.rejects(f.tool('send', {...args,mentions:['member']}, 'same-request'), /同一次调用/);
   assert.equal(f.sent.length, 1);
   assert.deepEqual(f.sent[0].body, {threadId:group, text:'明天见',
     quote:{messageId:'one',serverId:'9007199254740993'}, mentions:{userIds:['member','fish2']}});
@@ -35,16 +35,16 @@ test('不能给私聊、已退群成员、同名文字、自己或所有人发�
   f.incoming('two','alice');
   await until(() => f.received.length === 2);
   for (const mentions of [null,[],['owner'],['notify@all'],['member','member'],['gone'],['墨鱼'],['member','outsider'],{all:true}]) {
-    await assert.rejects(f.tool('reply',{ref:f.ref(), text:'你好', mentions}));
+    await assert.rejects(f.tool('send',{ref:f.ref(), text:'你好', mentions}));
   }
-  await assert.rejects(f.tool('reply',{ref:f.ref(1), text:'你好', mentions:['member']}));
+  await assert.rejects(f.tool('send',{ref:f.ref(1), text:'你好', mentions:['member']}));
   assert.equal(f.sent.length,0);
   await f.reply(f.ref(),'请发到 hello@example.org');
   assert.equal(f.sent.length,1);
   assert.equal(f.sent[0].body.mentions,undefined);
 });
 
-test('模型按本轮消息在原聊天拨号，跨聊天需要管理员，历史不能触发重拨', async t => {
+test('模型可选择当前或其他已接入聊天拨号，不重复执行同一轮的相同拨号', async t => {
   const f = await fixture(t);
   await f.grant(['alice', group]);
   const dials: unknown[] = [];
@@ -53,43 +53,43 @@ test('模型按本轮消息在原聊天拨号，跨聊天需要管理员，历�
   });
   f.incoming('first','alice');
   await until(() => f.received.length === 1);
-  await assert.rejects(f.tool('dial',{kind:'voice',chat:'读书会',invitees:['member']}));
+  await f.tool('dial',{kind:'voice',ref:f.ref(),chat:'读书会',invitees:['member']});
   await assert.rejects(f.tool('dial',{kind:'voice',ref:f.ref(),chat:'读书会',invitees:['member']}));
   const reply = await f.tool('dial',{ref:f.ref(),kind:'voice'});
   assert.match(String(reply),/等待接听/);
-  assert.deepEqual(dials,[['alice','voice',undefined]]);
+  assert.deepEqual(dials,[[group,'voice',['member']],['alice','voice',undefined]]);
   await assert.rejects(f.tool('dial',{ref:f.ref(),kind:'voice'}));
   f.world.onTurnEnded();
-  await assert.rejects(f.tool('dial',{ref:f.ref(),kind:'voice'}));
+  await assert.rejects(f.tool('dial',{ref:'not-a-ref',kind:'voice'}));
   f.incoming('second', group);
   await until(() => f.received.length === 2);
   await f.tool('dial',{ref:f.ref(1),kind:'video',invitees:['member']});
-  assert.deepEqual(dials[1],[group,'video',['member']]);
+  assert.deepEqual(dials[2],[group,'video',['member']]);
   assert.equal(f.sent.length,0);
 });
 
 test('自主拨号仅使用已接入目标，聊天名称重名时要求选编号', async t => {
   const f = await fixture(t);
   await f.grant(['alice','other',group]);
-  const peers = JSON.parse(String(await f.tool('call_settings',{})));
+  const peers=JSON.parse(String(await f.tool('chats',{}))).items;
   await assert.rejects(f.tool('dial',{chat:'青禾',kind:'voice'}), /唯一/);
-  await assert.rejects(f.tool('dial',{chat:peers[0].聊天编号,kind:'voice'}), /已关闭/);
+  const mock=t.mock.method(Calls.prototype,'dial',async (id:string,kind:string,who:unknown,check:()=>void)=>{check();return id;});
+  await f.tool('dial',{chat:peers[0].chat,kind:'voice'});
+  assert.equal(mock.mock.calls[0].arguments[0],'alice');
+  mock.mock.restore();
   await assert.rejects(f.tool('dial',{chat:'读书会',kind:'voice',invitees:[]}));
-  await assert.rejects(f.tool('dial',{chat:'读书会',kind:'voice',invitees:['member']}), /已关闭/);
   await assert.rejects(f.tool('dial',{chat:'未知',kind:'video'}));
 });
 
-test('管理员可以从私聊指定另一个群，核对群成员并发起通话；普通好友不能跨聊天委托', async t => {
+test('查询群聊成员不依赖发言人角色，邀请仍使用本群的真实成员编号', async t => {
   const f = await fixture(t);
   const { binding } = await f.grant(['alice', 'other', group]);
   const calls = (method: string, ...args: unknown[]) =>
     f.world.webUi().invoke!('calls', method, args) as Promise<any>;
-  await calls('policy', binding, (await calls('state')).revision, 'alice', 'admin', true);
-  await calls('policy', binding, (await calls('state')).revision, group, 'voice', true);
   f.incoming('ordinary', 'other');
   await until(() => f.received.length === 1);
-  await assert.rejects(f.tool('group_members', { ref:f.ref(), chat:'读书会' }));
-  await assert.rejects(f.tool('group_members', { chat:'读书会' }));
+  assert.equal(JSON.parse(String(await f.tool('group_members',{ref:f.ref(),chat:'读书会'}))).members.length,2);
+  assert.equal(JSON.parse(String(await f.tool('group_members',{chat:'读书会'}))).members.length,2);
   f.world.onTurnEnded();
   f.incoming('admin', 'alice');
   await until(() => f.received.length === 2);

@@ -55,7 +55,7 @@
 .wca-search { width: 100%; min-width: 0; padding: 10px 12px; }
 .wca-list {
   min-width: 0;
-  max-height: clamp(205px, calc(100dvh - 420px), 590px);
+  max-height: clamp(205px, calc(100dvh - 490px), 590px);
   overflow: auto;
   overscroll-behavior: contain;
   scrollbar-width: thin;
@@ -63,7 +63,9 @@
   padding: 0 4px;
 }
 .wca-chat, .wca-auto { display: flex; gap: 12px; align-items: center; cursor: pointer; }
-.wca-chat { padding: 11px 10px; border-bottom: 1px solid var(--wa-border); }
+.wca-chat { min-width:0; padding: 11px 10px; border-bottom: 1px solid var(--wa-border); }
+.wca-chat .wca-names small { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.wca-chat .wca-kind { flex:none; }
 .wca-chat:last-child { border-bottom-color: transparent; }
 .wca-chat .wca-avatar { width: 34px; height: 34px; font-size: 14px; border-radius: 11px; }
 .wca-chat:hover { background: var(--sheet-2, #f2f5f7); }
@@ -164,8 +166,6 @@
 .wca-notes { min-width: 0; }
 .wca-notes > summary { cursor: pointer; font-weight: 550; }
 .wca-notes > :not(summary) { margin-top: 10px; }
-.wca-terms { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; margin: 0; }
-.wca-approval { display: grid; gap: 8px; padding: 14px; border-radius: 12px; background: var(--sheet-2); overflow-wrap: anywhere; }
 
 
 /* Receipt details stay next to the action even after the next status poll. */

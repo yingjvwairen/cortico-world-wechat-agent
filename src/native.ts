@@ -54,12 +54,26 @@ export interface Message {
     scene?: string; status?: string; greeting?: string; recipientId?: string; amountText?: string; memo?: string };
   quote?: { embeddedText?: string; senderName?: string };
 }
+// Only the account supplied by WeChat for the actual speaker can identify a
+// person. Group ids, notification targets and quoted names cannot.
+export function personId(id: string | null | undefined): string | undefined {
+  return id && id !== 'notify@all' && !id.endsWith('@chatroom') ? id : undefined;
+}
+
+export function messageAuthor(m: Message, group: boolean) {
+  if (m.direction !== 'incoming' || m.type === 10000 || m.summary?.kind === 'pat') return;
+  if (!group && m.senderId !== m.threadId) return;
+  return personId(m.senderId);
+}
+
 export interface WechatEvent {
   cursor: string;
   kind: string;
   createdAt: string;
   data: {
     messageId?: string;
+    requestId?: string;
+    operationId?: string;
     threadId?: string;
     origin?: string;
     serverId?: string;

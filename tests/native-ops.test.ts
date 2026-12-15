@@ -7,32 +7,7 @@ import { nativeRoutes, nativeTypes } from '../src/native-contract.ts';
 import { catalog, operationRequest, routeOf } from '../src/native-ops.ts';
 import { NativeClient } from '../src/native.ts';
 import { SocialTools } from '../src/social.ts';
-import { migratePolicy, CallPolicy } from '../src/call-policy.ts';
 import { fixture, until } from './fixture.ts';
-
-test('旧版主管理员、审批人和未决申请不自动获得新增权限，保留通话偏好', () => {
-  const legacy = { manager: { id: 'owner', since: 100 }, rules: [
-    {id:'owner', approver:true, voice:false,video:false},
-    {id:'friend', approver:true, paymentManagerGrant:{ id:'x',since:200 },voice:true,video:false},
-    {id:'group', approver:false, computerSince:101,voice:false,video:true},
-  ] };
-  const peers = legacy.rules.map(p=>({id:p.id,name:p.id,kind:p.id === 'group'?'group':'direct'}));
-  let state = migratePolicy(legacy, peers);
-  const p = new CallPolicy(()=>peers,()=>state,s=>{state=s;});
-  assert.deepEqual(p.peers().map(x=>x.admin),[false,false,false]);
-  assert.ok(p.snapshot().reviewAdmin);
-  assert.equal(p.peers()[0].voice,false);
-  assert.equal(p.peers()[1].payment,false);
-  assert.equal(p.peers()[2].computer,false);
-  assert.equal(p.peers()[2].video,true);
-  p.update(state.revision, 'friend','admin',true);
-  assert.equal(p.snapshot().reviewAdmin,false);
-  p.update(state.revision, 'friend','admin',false);
-  assert.equal(p.peers()[1].voice,true);
-  assert.equal(p.peers()[1].video,false);
-  assert.equal(p.peers()[1].payment,false);
-  assert.equal(migratePolicy(legacy, peers.slice(1)).rules.some(x=>x.adminGrant),false);
-});
 
 function sample(s: any): any {
   if (s.ref) return sample(nativeTypes[s.ref as keyof typeof nativeTypes]);
@@ -100,7 +75,7 @@ test('模拟原生服务验证 GET、POST、PATCH、PUT、DELETE、二进制、�
   const api=new NativeClient((server.address() as AddressInfo).port,'test');
   const social=new SocialTools(api,'test');
   const call=(args:Record<string,unknown>,ref='a')=>social.invoke(ref,args,AbortSignal.timeout(5000),{
-    admin:async()=>()=>{},article:async()=>({id:'original',check:()=>{}}),stage:async()=>null});
+    account:async()=>()=>{},article:async()=>({id:'original',check:()=>{}}),stage:async()=>null});
   const get=await call({operation:'listContacts',query:{search:'x'}});
   assert.doesNotMatch(String(get),/secret/);
   const post={operation:'postMoment',body:{content:{kind:'text',text:'mock'}}};
@@ -121,31 +96,20 @@ test('模拟原生服务验证 GET、POST、PATCH、PUT、DELETE、二进制、�
   assert.ok(seen.every(it=>it.includes('/v1/accounts/test/')));
 });
 
-test('在真实 World 调度中，只有本轮管理员可调用全局原生操作，管理权撤销、结束、引用、维护路由均阻断',async t=>{
+test('原生工具按当前账号执行，无需管理员发言；本机认证和服务维护不暴露', async t=>{
   const f=await fixture(t);
-  const {binding}=await f.grant(['alice','other','room@chatroom']);
-  const panel=async(method:string,...args:unknown[])=>f.world.webUi().invoke!('calls',method,args) as Promise<Record<string,any>>;
-  const set=async(id:string,field:string,on:boolean)=>panel('policy',binding,(await panel('state')).revision,id,field,on);
-  await set('alice','admin',true);
-  await set('other','computer',true);
-  f.incoming('one','room@chatroom',{senderId:'alice',body:'查群聊'});
-  f.incoming('two','other');
-  f.incoming('quote','alice',{quote:{embeddedText:'查群聊'}});
-  await until(()=>f.received.length===3);
-  const invoke=(i:number,operation='listGroups')=>f.tool('native',{ref:f.ref(i),operation});
-  assert.match(String(await invoke(0)),/读书会/);
-  await assert.rejects(invoke(1));
-  await assert.rejects(invoke(2));
-  for(const name of ['listTokens','issueToken','forgetCredentials','getOperationQr','shutdownDaemon','openRedPacket']) {
-    await assert.rejects(invoke(0,name));
+  await f.grant(['alice','room@chatroom']);
+  f.incoming('one','room@chatroom',{senderId:'member'});
+  await until(()=>f.received.length===1);
+  const args={ref:f.ref(),operation:'listGroups'};
+  assert.match(String(await f.tool('native',args)),/读书会/);
+  for(const operation of ['listTokens','issueToken','forgetCredentials','getOperationQr','shutdownDaemon','openRedPacket']) {
+    await assert.rejects(f.tool('native',{...args,operation}));
   }
-  await set('alice','admin',false);
-  await set('alice','admin',true);
-  await assert.rejects(invoke(0));
-  f.incoming('fresh','alice');
-  await until(()=>f.received.length===4);
   f.world.onTurnEnded();
-  await assert.rejects(invoke(3));
+  assert.match(String(await f.tool('native',{operation:'listGroups'})),/读书会/);
+  await f.grant(['alice'],false);
+  await assert.rejects(f.tool('native',args));
   assert.equal(f.sent.length,0);
 });
 
@@ -165,7 +129,7 @@ test('逐项将任务目录送到隔离 HTTP 服务，核对方法、路径、�
   const api = new NativeClient((server.address() as AddressInfo).port,'mock');
   const social = new SocialTools(api,'test');
   const signal=AbortSignal.timeout(12000);
-  const fakeAccess={admin:async()=>()=>{},article:async()=>({id:'unused',check:()=>{}}),
+  const fakeAccess={account:async()=>()=>{},article:async()=>({id:'unused',check:()=>{}}),
     stage:async()=>api.upload('/accounts/test',Buffer.from('x'),'test.txt',signal,'text/plain')};
   for (const [op,route] of Object.entries(nativeRoutes)) {
     if (route.mode!=='action') continue;
@@ -185,19 +149,4 @@ test('逐项将任务目录送到隔离 HTTP 服务，核对方法、路径、�
     if ('body' in input) assert.deepEqual(JSON.parse(got.body.toString()),input.body,op);
   }
   assert.equal(records.length,131);
-});
-
-test('管理员权限是覆盖层，撤销后单独设置的电脑和支付权限恢复，群只接受管理员本人原话',()=>{
-  const contacts=[{id:'alice',kind:'direct',name:'A'},{id:'other',kind:'direct',name:'B'},
-    {id:'room@chatroom',kind:'group',name:'群'}];
-  let state=migratePolicy({manager:{id:'alice',since:1}},contacts);
-  const policy=new CallPolicy(()=>contacts,()=>state,v=>{state=v;});
-  policy.update(state.revision,'alice','admin',true);
-  for(const key of ['computer','payment','admin'])policy.update(state.revision,'other',key,true);
-  assert.equal(policy.fromChat(contacts[2],'unknown','添加管理员 B',new Date().toISOString()),null);
-  const actor = policy.identify(contacts[2],'alice')!;
-  assert.ok(policy.manage(actor, contacts[2], 'apply', {chat:'B',admin:false}));
-  const b=policy.peers()[1];
-  assert.ok(!b.admin && b.payment && b.computer && !b.video && !b.voice);
-  assert.equal(policy.fromChat(contacts[2],'other','添加管理员 B',new Date().toISOString()),null);
 });

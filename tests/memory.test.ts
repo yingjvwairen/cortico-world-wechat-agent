@@ -1,0 +1,58 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { fixture, until } from './fixture.ts';
+
+const room='room@chatroom';
+test('聊天接入、通话列表和消息处理不创建工作区，不返回记忆文件路径',async t=>{
+  const f=await fixture(t);
+  const workspace=join(f.dir,'workspace');
+  const {binding}=await f.grant(['alice',room]);
+  await f.world.webUi().invoke!('calls','state',[]);
+  f.incoming('a',room,{senderId:'alice',body:'同意 12345678'});
+  await until(()=>f.received.length===1);
+  const msg=JSON.parse(f.received[0].text);
+  const chats=JSON.parse(String(await f.tool('chats',{}))).items;
+  assert.equal(msg.wechatId,'alice');
+  assert.equal(msg.内容,'同意 12345678');
+  assert.equal(msg.会话编号,chats[1].chat);
+  assert.equal(msg.wechatId,chats[0].wechatId);
+  assert.ok(chats.every((p:any)=>!Object.hasOwn(p,'memory')));
+  assert.ok(!Object.hasOwn(msg,'人物记忆') && !Object.hasOwn(msg,'群聊记忆'));
+  await assert.rejects(f.invoke('openNote',binding,'alice'));
+  assert.equal(existsSync(workspace),false);
+  assert.equal(f.sent.length,0);
+});
+
+test('笔记移动、重命名、合并后重新接入和重启不重建空白文件，身份保持稳定',async t=>{
+  const f=await fixture(t);
+  const ws=join(f.dir,'workspace');
+  const people=join(ws,'partner','people');
+  const groups=join(ws,'partner','groups');
+  for (const dir of [people,groups]) mkdirSync(dir,{recursive:true});
+  const note=join(people,'青禾.md');
+  writeFileSync(note,'和读书会的约定');
+  await f.grant(['alice',room]);
+  const list=async()=>JSON.parse(String(await f.tool('chats',{}))).items;
+  const ids=(await list()).map((r:any)=>r.chat);
+  const archived=join(ws,'阅读与讨论.md');
+  renameSync(note,archived);
+  await f.grant([]);
+  f.threads.find(r=>r.id==='alice')!.displayName='新备注';
+  await f.grant(['alice',room]);
+  await f.world.stop();
+  await f.world.start(f.host);
+  await f.phase('online');
+  assert.deepEqual((await list()).map((r:any)=>r.chat),ids);
+  assert.deepEqual(readdirSync(people),[]);
+  assert.deepEqual(readdirSync(groups),[]);
+  assert.equal(readFileSync(archived,'utf8'),'和读书会的约定');
+  f.incoming('b',room,{senderId:'unselected',body:'看看这个'});
+  await until(()=>f.received.length===1);
+  const item=JSON.parse(f.received[0].text);
+  assert.equal(item.wechatId,'unselected');
+  assert.equal(item.会话编号,ids[1]);
+  assert.equal(item.已接入好友,undefined);
+  assert.ok(!f.received[0].text.includes('阅读与讨论'));
+});

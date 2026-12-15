@@ -1,7 +1,7 @@
 {
   "name": "cortico-world-wechat-agent",
-  "version": "0.4.5",
-  "description": "在微信私聊和群聊中与 Coopanion 桌宠对话，收发多媒体、@ 群成员，发起和接听语音或视频通话。支持切换账号、搜索本机聊天记录，按好友和群聊约定权限。使用非官方客户端，仅支持 Windows x64。",
+  "version": "1.0.0",
+  "description": "让 Coopanion 桌宠参与微信私聊和群聊，收发文字与多媒体、引用和 @ 成员、拨打或接听语音与视频通话。按微信账号区分同名好友，可切换账号、查询本机历史和发送回执。使用非官方客户端，仅支持 Windows x64。",
   "type": "module",
   "license": "MIT",
   "author": {
@@ -43,13 +43,11 @@
     "displayName": "微信助手",
     "tags": [
       "im",
-      "memory",
       "voice",
       "video",
-      "computer-use",
+      "memory",
       "local",
       "experimental",
-      "internal-state",
       "external-setup",
       "high-cost",
       "sensitive-data",
@@ -69,17 +67,18 @@
     "locales": {
       "zh": {
         "displayName": "微信助手",
-        "description": "在微信私聊和群聊中与 Coopanion 桌宠对话，收发多媒体、@ 群成员，发起和接听语音或视频通话。支持切换账号、搜索本机聊天记录，按好友和群聊约定权限。使用非官方客户端，仅支持 Windows x64。"
+        "description": "让 Coopanion 桌宠参与微信私聊和群聊，收发文字与多媒体、引用和 @ 成员、拨打或接听语音与视频通话。按微信账号区分同名好友，可切换账号、查询本机历史和发送回执。使用非官方客户端，仅支持 Windows x64。"
       },
       "en": {
         "displayName": "WeChat Assistant",
-        "description": "Chat with your Coopanion pet in WeChat direct and group chats. Share media, mention members, make and take voice and video calls, switch accounts, search local history and set permissions per chat. Unofficial client for Windows x64."
+        "description": "Bring your Coopanion pet into WeChat chats and groups. Exchange messages and media, quote replies, mention members and join voice or video calls. Distinguish contacts by account, switch accounts and check local history and send receipts. Unofficial client for Windows x64."
       }
     }
   },
   "files": [
     "src",
     "docs/native-operations.md",
+    "docs/capabilities.md",
     "panel",
     "assets",
     "describe.json",
@@ -92,6 +91,7 @@
     "registry": "https://registry.npmjs.org/"
   },
   "scripts": {
+    "audit:wechat": "node --import tsx scripts/audit.ts",
     "typecheck": "tsc --noEmit",
     "test": "node --import tsx --test --test-concurrency=1 tests/*.test.ts"
   },

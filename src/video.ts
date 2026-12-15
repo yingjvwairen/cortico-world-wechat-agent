@@ -18,7 +18,7 @@ type OnError = (reason: string) => void;
 export function validateLayers(input: unknown, allowed: Set<string>): Layer[] {
   if (!Array.isArray(input) || !input.length || input.length > 6) throw new Error('请提供 1 到 6 个画面图层。');
   return input.map(layer => {
-    if (!layer || !allowed.has(layer.source)) throw new Error('这个画面来源未在本次通话中授权。');
+    if (!layer || !allowed.has(layer.source)) throw new Error('本次通话中找不到该画面来源。');
     for (const rect of [layer.rect, layer.crop]) {
       if (rect === undefined) continue;
       if (!Array.isArray(rect) || rect.length !== 4 ||
@@ -95,7 +95,7 @@ export async function cameras(): Promise<string[]> {
 
 interface WindowSource { source: string; title: string }
 
-// Window titles are exposed only after the user has shared this desktop for the call.
+// Enumerated on demand for the current video call. Merely listing sources starts no capture.
 async function listWindows(signal: AbortSignal): Promise<WindowSource[]> {
   const shell = join(process.env.SystemRoot || 'C:\\Windows', 'System32/WindowsPowerShell/v1.0/powershell.exe');
   const script = [
@@ -262,6 +262,12 @@ export class RemoteVideo {
   }
 }
 
+export interface SceneInputs {
+  cameras: typeof cameras;
+  windows: typeof listWindows;
+  feed: (...args: Parameters<typeof deviceFeed>) => Capture;
+}
+
 export class VideoStage {
   private readonly inputs = new Map<string, Capture>();
   private readonly frames = new Map<string, Frame>();
@@ -274,7 +280,8 @@ export class VideoStage {
   private epoch = 0;
   private closed = false;
   private revision = 0;
-  constructor(private readonly petPort: number, private readonly fail: OnError) {}
+  constructor(private readonly petPort: number, private readonly fail: OnError,
+    private readonly sources:SceneInputs = { cameras, windows:listWindows, feed:deviceFeed }) {}
 
   describe() {
     const available = ['pet'];
@@ -286,12 +293,36 @@ export class VideoStage {
   async discover(signal: AbortSignal) {
     const revision = this.revision;
     const [devices, windows] = await Promise.all([
-      cameras().catch(() => []), this.desktop ? listWindows(signal).catch(() => []) : Promise.resolve([]),
+      this.sources.cameras().catch(() => []), this.sources.windows(signal).catch(() => []),
     ]);
     if (this.closed || this.revision !== revision) throw new Error('本次通话的画面范围已变化。');
-    this.windows = this.desktop ? windows : [];
-    return { ...this.describe(), 已检测摄像头数量: devices.length,
-      允许的摄像头: this.camera || undefined, 桌面已授权: this.desktop };
+    this.windows = windows;
+    return { ...this.describe(), windows, devices:devices.map((name,i)=>({cameraIndex:i+1,name})),
+      available:['pet','desktop',...windows.map(w=>w.source),...(devices.length?['camera']:[])] };
+  }
+
+  // Validate the entire composition before opening any feed. A camera or
+  // window is only enumerated when the model actually selects that source.
+  async plan(input: unknown, index: unknown, signal: AbortSignal) {
+    if (!Array.isArray(input)) throw new Error('请选择画面图层。');
+    const revision = this.revision;
+    const needsCamera = input.some(l=>l?.source==='camera');
+    const windowsRequested = input.some(l=>String(l?.source).startsWith('window:'));
+    const [devices,windows] = await Promise.all([
+      needsCamera ? this.sources.cameras() : Promise.resolve([]),
+      windowsRequested ? this.sources.windows(signal) : Promise.resolve([]),
+    ]);
+    signal.throwIfAborted();
+    if (this.closed || revision!==this.revision) throw new Error('通话画面已变化。');
+    const slot = index ?? 1;
+    if (needsCamera && (typeof slot!=='number' || !Number.isInteger(slot) || !devices[slot-1])) {
+      throw new Error('找不到所选摄像头，可查询当前设备列表。');
+    }
+    const sources = new Set(['pet','desktop',...windows.map(w=>w.source),...(devices.length?['camera']:[])]);
+    const layers = validateLayers(input,sources);
+    this.windows=windows;
+    return {layers, desktop:windowsRequested || layers.some(l=>l.source==='desktop'),
+      camera:needsCamera ? devices[Number(slot)-1] : ''};
   }
 
   grant(desktop: boolean, camera: string) {
@@ -323,7 +354,7 @@ export class VideoStage {
         else this.frames.delete('pet');
       };
       const feed = source === 'pet' ? petFeed(this.petPort, accept, failed)
-        : deviceFeed(source, this.camera, accept, failed);
+        : this.sources.feed(source, this.camera, accept, failed);
       this.inputs.set(source, feed);
     }
   }

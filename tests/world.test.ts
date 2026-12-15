@@ -2,83 +2,6 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { fixture, until } from './fixture.ts';
 
-test('通话自主参与仅授予指定的已接入对象，重启后保留，新加或移除后重加不会继承', async t => {
-  const f = await fixture(t);
-  const { binding } = await f.grant(['alice', 'room@chatroom']);
-  const calls = (method: string, ...args: unknown[]) =>
-    f.world.webUi().invoke!('calls', method, args) as Promise<{ revision: string; peers: Array<{id: string; voice: boolean; video: boolean}> }>;
-  const { revision } = await calls('state');
-  await assert.rejects(calls('policy', 'wrong', revision, 'alice', 'video', true));
-  await assert.rejects(calls('policy', binding, revision, 'other', 'voice', true));
-  const next = await calls('policy', binding, revision, 'alice', 'voice', true);
-  await assert.rejects(calls('policy', binding, revision, 'alice', 'video', true));
-  await calls('policy', binding, next.revision, 'room@chatroom', 'video', true);
-  await f.world.stop();
-  await f.world.start(f.host);
-  await f.phase('online');
-  assert.deepEqual((await calls('state')).peers.map(p => [p.voice, p.video]), [[true, false], [false, true]]);
-  await f.grant(['alice', 'other']);
-  await f.grant(['alice', 'room@chatroom', 'other']);
-  const current = (await calls('state')).peers;
-  assert.deepEqual(current.filter(p => p.voice || p.video).map(p => p.id), ['alice']);
-});
-
-test('模型只能提出申请，私聊管理员、一次性确认和群权限均按真实身份核验', async t => {
-  const f = await fixture(t);
-  const { binding } = await f.grant(['alice', 'room@chatroom', 'other']);
-  const calls = (method: string, ...args: unknown[]) =>
-    f.world.webUi().invoke!('calls', method, args) as Promise<Record<string, any>>;
-  const revision = (await calls('state')).revision;
-  await assert.rejects(calls('policy', binding, revision, 'room@chatroom', 'admin', true));
-  await calls('policy', binding, revision, 'alice', 'admin', true);
-  await assert.rejects(f.tool('call_settings', { chat: '读书会', admin: true }));
-  await assert.rejects(f.tool('call_settings', { chat: '青禾', video: true }));
-  const result = await f.tool('call_settings', { chat: '读书会', video: true });
-  assert.match(String(result), /等待管理员/);
-  assert.equal(f.sent[0].body.threadId, 'alice');
-  const code = /同意 (\d{8})/.exec(String(f.sent[0].body.text))![1];
-  assert.ok(!String(result).includes(code));
-  const approve = { body: '同意 ' + code };
-  f.incoming('group', 'room@chatroom', { ...approve, senderId: 'member' });
-  f.incoming('same-name', 'other', approve);
-  f.incoming('quoted', 'alice', { ...approve, quote: { embeddedText: '同意' } });
-  f.incoming('forged', 'alice', { ...approve, senderId: 'other' });
-  await until(() => f.received.length === 4);
-  assert.equal((await calls('state')).peers[1].video, false);
-  f.incoming('stale', 'alice', { ...approve, createdAt: '2000-01-01T00:00:00Z' });
-  await until(() => f.received.length === 5);
-  assert.equal((await calls('state')).peers[1].video, false);
-  f.incoming('genuine', 'alice', approve);
-  await until(() => f.sent.length === 2);
-  const updated = await calls('state');
-  assert.equal(updated.peers[1].voice, false);
-  assert.equal(updated.peers[1].video, true);
-  assert.equal(updated.pendingChanges.length, 0);
-  f.incoming('replay', 'alice', approve);
-  await until(() => f.sent.length === 3);
-  assert.match(String(f.sent[2].body.text), /已处理/);
-  assert.equal(f.received.length, 5);
-});
-
-test('撤销微信管理员同步取消进行中的申请，仍可由本机独立处理', async t => {
-  const f = await fixture(t);
-  const { binding } = await f.grant(['alice','room@chatroom']);
-  const calls = (method: string, ...args: unknown[]) =>
-    f.world.webUi().invoke!('calls', method, args) as Promise<Record<string, any>>;
-  await calls('policy', binding, (await calls('state')).revision, 'alice', 'admin', true);
-  await f.tool('call_settings', { chat: '读书会', voice: true });
-  const before = await calls('state');
-  const reset = await calls('policy', binding, before.revision, 'alice', 'admin', false);
-  assert.equal(reset.pendingChanges.length, 0);
-  await assert.rejects(calls('decision', binding, before.pendingChanges[0].id, true));
-  await f.tool('call_settings', { chat: '青禾', voice: true });
-  const id = (await calls('state')).pendingChanges[0].id;
-  assert.equal((await calls('decision', binding, id, false)).peers[0].voice, false);
-  await f.tool('call_settings', { chat: '青禾', voice: true });
-  const next = (await calls('state')).pendingChanges[0].id;
-  assert.equal((await calls('decision', binding, next, true)).peers[0].voice, true);
-});
-
 test('新账号从通讯录选择好友和群，按来源翻页，首条消息可直接回复', async t => {
   const f = await fixture(t);
   f.native.fresh = true;
@@ -100,7 +23,7 @@ test('新账号从通讯录选择好友和群，按来源翻页，首条消息�
 test('扫码由用户发起，重复点击仅创建一次登录操作，手机确认后进入未授权状态', async t => {
   const f = await fixture(t, false);
   assert.equal(f.native.loginRequests, 0);
-  await Promise.all([f.invoke('login'), f.invoke('login')]);
+  await Promise.all([f.invoke('login','test'), f.invoke('login','test')]);
   await f.phase('waiting');
   assert.equal(f.native.loginRequests, 1);
   assert.ok((await f.invoke('state')).qr);
@@ -117,7 +40,7 @@ test('扫码由用户发起，重复点击仅创建一次登录操作，手机�
 test('扫码已成功但账号尚在同步时，界面不会要求重复扫码', async t => {
   const f = await fixture(t, false);
   f.native.loginPhase = 'succeeded';
-  await f.invoke('login');
+  await f.invoke('login','test');
   await f.phase('waiting');
   await f.phase('syncing');
   assert.equal((await f.invoke('state')).qr, undefined);
@@ -145,7 +68,7 @@ test('好友、群聊共享同一条事件流，按原消息路由，历史查�
     { threadId: 'room@chatroom', text: '群聊回复', quote: { messageId: 'two', serverId: '9007199254740993' } },
     { threadId: 'alice', text: '私聊回复' },
   ]);
-  await assert.rejects(f.tool('reply', { ref: f.ref(), text: '跨聊天', threadId: 'other' }));
+  await assert.rejects(f.tool('send', { ref: f.ref(), text: '跨聊天', threadId: 'other' }));
   await assert.rejects(f.reply('unknown'));
   assert.equal(f.sent.length, 2);
 });
@@ -162,6 +85,14 @@ test('同一好友跨群聊和私聊沿用发言标识，同群同名的不同�
   assert.equal(direct.senderKey, same.senderKey);
   assert.notEqual(same.senderKey, other.senderKey);
   assert.equal(JSON.parse(same.text).已接入好友, '青禾');
+  const directory=JSON.parse(String(await f.tool('chats',{}))).items;
+  assert.equal(JSON.parse(same.text).wechatId,JSON.parse(direct.text).wechatId);
+  assert.equal(JSON.parse(same.text).wechatId,directory[0].wechatId);
+  assert.equal(JSON.parse(other.text).wechatId,directory[1].wechatId);
+  assert.notEqual(directory[0].wechatId,directory[1].wechatId);
+  assert.equal(directory[2].wechatId,undefined);
+  assert.notEqual(directory[0].chat,directory[1].chat);
+  assert.equal(JSON.parse(other.text).会话编号,directory[2].chat);
   assert.notEqual(JSON.parse(direct.text).会话编号, JSON.parse(same.text).会话编号);
   assert.equal(JSON.parse(same.text).会话编号, JSON.parse(other.text).会话编号);
 });
@@ -225,6 +156,9 @@ test('微信通知进入回复判断，撤回后禁止回复旧消息', async t 
   f.push({ messageId: 'pat', threadId: 'alice', origin: 'live' }, 'message.recalled');
   await until(() => f.received.length === 3);
   assert.deepEqual(f.received.map(e => e.type), ['wechatagent.notice', 'wechatagent.notice', 'wechatagent.recall']);
+  assert.equal(JSON.parse(f.received[0].text).wechatId,null);
+  assert.equal(JSON.parse(f.received[1].text).wechatId,null);
+  assert.equal(JSON.parse(f.received[1].text).拍一拍来源,'alice');
   await assert.rejects(f.reply(f.ref(1)), /撤回/);
   assert.equal(f.sent.length, 0);
 });
@@ -260,8 +194,10 @@ test('响应丢失按幂等键查询，重启后重复调用不再提交', async
   await until(() => f.after.length === 2);
   assert.deepEqual(f.after, ['0', '1']);
   assert.match(String(await f.reply(f.ref())), /已接受/);
-  await assert.rejects(f.reply(f.ref(), '另一条'), /已经提交过回复/);
   assert.equal(f.sent.length, 1);
+  await f.reply(f.ref(), '另一条');
+  assert.equal(f.sent.length, 2);
+  assert.notEqual(f.sent[0].key,f.sent[1].key);
 });
 
 test('同一编号并发调用只提交一次，错误聊天的回执不得确认', async t => {

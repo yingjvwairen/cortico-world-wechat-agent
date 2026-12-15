@@ -16,9 +16,7 @@ export async function chooseProfile(api: NativeClient, profiles: Account[], sele
     if (!found) throw new Error('已保存的账号发生变化，请重新选择。');
     return found;
   }
-  // Older panels had no account selector. Never guess between two known identities.
-  if (selected === undefined && profiles.length === 1) return profiles[0];
-  if (selected === undefined && profiles.length > 1) throw new Error('请选择要登录的微信账号。');
+  if (selected === undefined) throw new Error('请选择要登录的微信账号。');
   const empty = profiles.find(p => !p.ownUsername);
   if (empty) return empty;
   const created = await api.json<{ id: string }>('/accounts', signal, profiles.length ? {} : { alias: 'Coopanion' });

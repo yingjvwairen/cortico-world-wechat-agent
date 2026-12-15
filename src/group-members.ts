@@ -12,6 +12,17 @@ interface NativeMember {
 interface MemberPage { items: NativeMember[]; nextCursor?: string | null; coverage?: { partial?: boolean } }
 export type Member = { id: string; name: string; nickname?: string };
 
+// An exact account lookup must never fall back to somebody's display name.
+export function memberFilter({wechatId,search=''}:Record<string,unknown>) {
+  if (typeof search!=='string' || search.length>128) throw new Error('请检查搜索词。');
+  const q=search.trim().toLowerCase();
+  if (wechatId!==undefined) {
+    if (typeof wechatId!=='string' || !wechatId.trim() || q) throw new Error('请单独用 wechatId 精确查找微信账号。');
+    return (m:Member)=>m.id===wechatId;
+  }
+  return (m:Member)=>[m.name,m.nickname,m.id].some(n=>n?.toLowerCase().includes(q));
+}
+
 function label(value?: string) {
   return value?.replace(/[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/gu, ' ').trim().slice(0, 100) || '';
 }

@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { NativeClient, NativeError, segment, type Message } from './native.ts';
+import { NativeClient, NativeError, messageAuthor, segment, type Message } from './native.ts';
 
 export const DEFAULT_HISTORY_LIMIT = 24;
 export const MAX_HISTORY_LIMIT = 100;
@@ -49,11 +49,10 @@ interface Page { items: Message[]; nextCursor?: string | null }
 interface Context {
   ref: string;
   thread: string;
+  group: boolean;
   check(): void;
   recalled(m: Message): boolean;
-  manager(m: Message): string | undefined;
   text(m: Message): string;
-  evidence?(m: Message): string | undefined;
 }
 
 const fingerprint = (text: string) => createHash('sha256').update(text).digest('hex');
@@ -179,8 +178,9 @@ export class ThreadHistory {
       }
       const body = ctx.text(m);
       if (entry.digest && entry.digest !== fingerprint(body)) throw new Error('这条消息已变化，请重新查询历史。');
-      const head = { 时间: m.createdAt, 发送者: m.direction === 'outgoing' ? '我' : m.senderId, ...linkFields(m),
-        前文编号: ctx.evidence?.(m), 管理员账号: ctx.manager(m), ...(entry.offset && { 接续上页: true }) };
+      const head = { 消息ID:m.id, 时间: m.createdAt, 发送者: m.direction === 'outgoing' ? '我' : undefined,
+        wechatId:messageAuthor(m,ctx.group) ?? null, ...linkFields(m),
+        ...(entry.offset && { 接续上页: true }) };
       const text = body.slice(entry.offset ?? 0);
       const overhead = JSON.stringify({ ...head, 内容: '' }).length + 1;
       if (text.length <= budget - overhead && JSON.stringify(text).length - 2 <= budget - overhead) {

@@ -9,12 +9,9 @@ const room = 'room@chatroom';
 const address = 'https://example.org/models/demo?q=2#intro';
 const card = 'https://mp.weixin.qq.com/s/demo';
 
-test('群友先贴网址，历史提供网址，后续电脑操作仅能核验本轮发言', async t => {
+test('群友先贴网址，历史保留资料，本轮身份来自真正的提问者', async t => {
   const f = await fixture(t);
-  const { binding } = await f.grant(['alice', room]);
-  const panel = async (method: string, ...args: unknown[]) =>
-    f.world.webUi().invoke!('calls', method, args) as Promise<Record<string, any>>;
-  await panel('policy', binding, (await panel('state')).revision, 'alice', 'admin', true);
+  await f.grant(['alice',room]);
   f.incoming('shared', room, { body: address, senderId: 'someone' });
   await until(() => f.received.length === 1);
   const source = JSON.parse(f.received[0].text);
@@ -26,18 +23,15 @@ test('群友先贴网址，历史提供网址，后续电脑操作仅能核验�
   await until(() => f.received.length === 2);
   const ref = f.ref(1);
   const question = JSON.parse(f.received[1].text);
-  assert.equal(question.可核验电脑操作, true);
-  assert.match(question.公开信息查询, /跳过电脑权限核验/);
-  assert.match(question.核验适用范围, /私有资料/);
+  assert.ok(question.已接入好友);
+  assert.equal(question.wechatId,'alice');
   const result = JSON.parse(String(await f.tool('history', {ref})));
   assert.equal(result.messages[1].内容, address);
   assert.equal(result.messages[1].链接类型, '文本网址');
   assert.equal(result.messages[1].回复编号, undefined);
-  await assert.rejects(f.tool('native', {ref:f.ref(0),operation:'getMessageArticle'}), /无需电脑操作核验/);
-  await assert.rejects(f.tool('call_settings', {ref:f.ref(0)}), /未通过/);
-  const check = JSON.parse(String(await f.tool('call_settings', {ref})));
-  assert.equal(check.电脑操作核验, '通过');
-  assert.equal(check.编号, ref);
+  await assert.rejects(f.tool('native', {ref:f.ref(0),operation:'getMessageArticle'}), /可直接使用浏览器/);
+  assert.equal(source.wechatId,'someone');
+  assert.equal(source.会话编号,question.会话编号);
   assert.equal(f.sent.length, 0);
   await f.reply(ref, '模拟阅读结果');
   assert.equal(f.sent.length, 1);
@@ -86,14 +80,13 @@ test('无管理员和电脑授权也能定位群友分享的网页，公开阅�
   await until(() => f.received.length === 3);
   const ref = f.ref(2);
   assert.equal(JSON.parse(f.received[2].text).可核验电脑操作, undefined);
-  assert.match(JSON.parse(f.received[2].text).公开信息查询, /直接阅读公开网页/);
+  assert.equal(JSON.parse(f.received[2].text).wechatId,'member2');
   const history = JSON.parse(String(await f.tool('history', { ref })));
   assert.equal(history.messages[2].内容, address);
   const path = { id: history.messages[1].文章消息ID };
   const req = { ref, operation:'getMessageArticle', path };
   assert.match(String(await f.tool('native', req)), /模拟公众号文章正文/);
-  await assert.rejects(f.tool('call_settings', { ref }));
-  await assert.rejects(f.tool('native', { ...req, operation:'getMessage' }));
+  assert.match(String(await f.tool('native', { ...req, operation:'getMessage' })),/article-card/);
   await assert.rejects(f.tool('native', { ...req, operation:'listContacts' }));
   await assert.rejects(f.tool('native', { ...req, body: {} }));
   await assert.rejects(f.tool('native', { ...req, path: { ...path, extra: 1 } }));

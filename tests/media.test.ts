@@ -17,8 +17,8 @@ test('群聊接收图片后用同一群的原件回复，好友聊天不能使�
   assert.ok(handle);
   f.incoming('private');
   await until(() => f.received.length === 2);
-  await assert.rejects(f.tool('send_media', { kind: 'image', handle, ref: f.ref(1) }));
-  await f.tool('send_media', { kind: 'image', handle, ref: f.ref() });
+  await assert.rejects(f.tool('send', { kind: 'image', handle, ref: f.ref(1) }));
+  await f.tool('send', { kind: 'image', handle, ref: f.ref() });
   assert.equal(f.sent[0].body.threadId, 'room@chatroom');
 });
 
@@ -56,11 +56,11 @@ for (const [kind, type, mime] of [
     assert.ok(handle);
     f.incoming('other', 'room@chatroom');
     await until(() => f.received.length === 2);
-    await assert.rejects(f.tool('send_media', { ref: f.ref(1), kind, handle }), /本聊天/);
+    await assert.rejects(f.tool('send', { ref: f.ref(1), kind, handle }), /本聊天/);
     const args = { ref: f.ref(), kind, handle };
     f.native.loseResponse = true;
-    assert.match(String(await f.tool('send_media', args)), /已接受/);
-    assert.match(String(await f.tool('send_media', args)), /已接受/);
+    assert.match(String(await f.tool('send', args)), /已接受/);
+    assert.match(String(await f.tool('send', args)), /已接受/);
     assert.deepEqual(f.uploads, [data]);
     assert.equal(f.sent.length, 1);
     assert.deepEqual(f.sent[0].body, kind === 'sticker'
@@ -81,9 +81,9 @@ test('延迟文件就绪只入站一次，不转发校验失败的数据', async
   await until(() => f.received.length === 1);
   assert.equal(f.blobs.size, 0);
   await assert.rejects(f.tool('attachment', { ref: f.ref() }), /不一致/);
-  await assert.rejects(f.tool('send_media', { ref: f.ref(), kind: 'file', handle: 'mem:PARTNER.md' }));
-  await assert.rejects(f.tool('send_media', { ref: f.ref(), kind: 'file', handle: 'mem:blobs/wechat/../secret' }));
-  await assert.rejects(f.tool('send_media', { ref: f.ref(), kind: 'file', name: '../secret', text: '内容' }));
+  await assert.rejects(f.tool('send', { ref: f.ref(), kind: 'file', handle: 'mem:PARTNER.md' }));
+  await assert.rejects(f.tool('send', { ref: f.ref(), kind: 'file', handle: 'mem:blobs/wechat/../secret' }));
+  await assert.rejects(f.tool('send', { ref: f.ref(), kind: 'file', name: '../secret', text: '内容' }));
   assert.equal(f.uploads.length, 0);
 });
 
@@ -94,8 +94,8 @@ test('微信收藏表情与中文文件名原生发送', async t => {
   f.incoming('two');
   await until(() => f.received.length === 2);
   assert.match(String(await f.tool('stickers', { ref: f.ref() })), /高兴/);
-  await f.tool('send_media', { ref: f.ref(), kind: 'sticker', stickerId: 'saved' });
-  await f.tool('send_media', { ref: f.ref(1), kind: 'file', text: '文档📝', name: '资料.txt' });
+  await f.tool('send', { ref: f.ref(), kind: 'sticker', stickerId: 'saved' });
+  await f.tool('send', { ref: f.ref(1), kind: 'file', text: '文档📝', name: '资料.txt' });
   assert.deepEqual(f.sent[0].body.source, { kind: 'saved', stickerId: 'saved' });
   assert.equal(f.uploads[0].toString(), '文档📝');
 });

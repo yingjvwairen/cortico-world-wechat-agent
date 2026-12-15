@@ -51,7 +51,7 @@ function validate(input: unknown, source: Schema, key: string, depth = 0): void 
   }
 }
 
-function stable(v: unknown): string {
+export function stable(v: unknown): string {
   if (Array.isArray(v)) return '[' + v.map(stable).join(',') + ']';
   if (record(v)) return '{' + Object.keys(v).sort().map(k => JSON.stringify(k) + ':' + stable(v[k])).join(',') + '}';
   return JSON.stringify(v);
@@ -108,14 +108,14 @@ const labels: Record<string, string> = {
   accounts: '账号状态、能力和设置', system: '服务健康状态',
 };
 
-export function catalog(args: Bag) {
+export function catalog(args: Bag, detail: Bag = {}) {
   const entries = Object.entries(routes).filter(([, r]) => r.mode === 'action');
   const { category, operation, typeName, offset = 0 } = args;
   let data: unknown;
   if (typeof operation === 'string') {
     const r = routeOf(operation);
     if (r.mode !== 'action') throw new Error('请使用微信助手对应的内置功能或本机面板。');
-    data = { operation, description: r.summary, path: slots(r), query: r.query && shape(r.query),
+    data = { operation, ...detail, description: r.summary, path: slots(r), query: r.query && shape(r.query),
       body: r.body && shape(r.body), bodyRequired: !!r.required, revisionRequired: !!r.revision,
       ...(operation === 'uploadSource' && { file: '参数 handle 取本条附件 log: 或 mem:blobs/wechat/ 文件，name 为安全文件名' }),
       tips: '键尾 ? 表示可选。path 传同名字符串，typeName 可单独查询。' };
