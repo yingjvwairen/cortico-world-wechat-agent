@@ -25,6 +25,8 @@ export async function fixture(t: TestContext, online = true) {
   const dir = mkdtempSync(join(tmpdir(), 'wechat-world-'));
   const account: Account = { id: 'test', ownUsername: 'owner', authenticated: online,
     connection: online ? 'online' : 'disconnected' };
+  const accounts = [account];
+  const auth = { logout: [] as string[], login: [] as string[], cancel: 0, checks: 0, result: 'confirmed' };
   const threads = [
     { accountId: 'test', id: 'alice', displayName: '青禾', kind: 'direct' },
     { accountId: 'test', id: 'room@chatroom', displayName: '读书会', kind: 'group' },
@@ -54,8 +56,31 @@ export async function fixture(t: TestContext, online = true) {
     }
     if (req.headers.authorization !== 'Bearer test') return json({}, 401);
     const url = new URL(req.url!, 'http://127.0.0.1');
-    const path = decodeURIComponent(url.pathname).replace('/v1/accounts/test/', '');
-    if (path === '/v1/accounts') return json({ items: [account] });
+    const route = decodeURIComponent(url.pathname);
+    if (route === '/v1/accounts') {
+      if (req.method === 'GET') return json({ items: accounts });
+      const slot: Account = { id:'slot-' + accounts.length, ownUsername:null, authenticated:false, connection:'disconnected' };
+      accounts.push(slot);
+      return json({ id:slot.id }, 201);
+    }
+    const profile = accounts.find(a => route.startsWith('/v1/accounts/' + a.id + '/'));
+    if (!profile) return json({}, 404);
+    const path = route.replace('/v1/accounts/' + profile.id + '/', '');
+    if (path === 'logout') {
+      if (req.method !== 'POST' || !req.headers['idempotency-key']) return json({}, 400);
+      auth.logout.push(profile.id);
+      if (auth.result === 'reject') return json({}, 409);
+      profile.authenticated = false;
+      profile.connection = 'disconnected';
+      if (auth.result === 'lost') return res.destroy();
+      return json({ id:'out', accountId:profile.id, kind:'logout', state:'queued' }, 202);
+    }
+    if (path === 'account-operations/out') {
+      auth.checks++;
+      return json({ id:'out', accountId:profile.id, kind:'logout',
+        state:auth.result === 'confirmed' ? 'succeeded' : 'needs_review',
+        result: { localCommitted:true, remoteOutcome:auth.result } });
+    }
     if (path === 'threads') return json({ items: native.fresh ? [] : threads });
     if (path === 'contacts') {
       if (!native.fresh) return json({ items: [] });
@@ -75,8 +100,9 @@ export async function fixture(t: TestContext, online = true) {
       { roomId: 'left@chatroom', displayName: '曾在的群', isInGroup: false },
     ] });
     if (path === 'auth/login') {
+      auth.login.push(profile.id);
       native.loginRequests++;
-      return json({ id: 'login-1', accountId: 'test', state: 'awaiting_scan',
+      return json({ id: 'login-1', accountId: profile.id, state: 'awaiting_scan',
         result: { qrAvailable: true, qrGeneration: 1 } }, 202);
     }
     if (path === 'account-operations/login-1/qr') {
@@ -84,7 +110,11 @@ export async function fixture(t: TestContext, online = true) {
       return res.end(Buffer.from('89504e470d0a1a0a', 'hex'));
     }
     if (path === 'account-operations/login-1') {
-      return json({ id: 'login-1', accountId: 'test', state: native.loginPhase });
+      if (req.method === 'DELETE') {
+        auth.cancel++;
+        return json({ id:'login-1', accountId:profile.id, state:'cancelled', kind:'login' });
+      }
+      return json({ id: 'login-1', accountId: profile.id, state: native.loginPhase });
     }
     if (path === 'events') return json({ items: [], nextCursor: String(events.length) });
     if (path === 'events/stream') {
@@ -137,9 +167,20 @@ export async function fixture(t: TestContext, online = true) {
       }
       return json({}, 400);
     }
+    if (/^messages\/[^/]+\/article$/.test(path)) {
+      const id = path.split('/')[1];
+      if (!messages.get(id)?.link?.url?.startsWith('https://mp.weixin.qq.com/')) return json({}, 400);
+      return json({ messageId: id, markdown: '模拟公众号文章正文'.repeat(id === 'long-article' ? 1000 : 1) });
+    }
     if (path.startsWith('messages/')) {
       const row = messages.get(path.slice(9));
       return row ? json(row) : json({}, 404);
+    }
+    if (/^threads\/[^/]+$/.test(path)) {
+      const thread = threads.find(p => p.id === path.split('/')[1]);
+      const last = [...messages.values()].reverse().find(m => m.threadId === thread?.id);
+      if (!thread || !last) return json({}, 404);
+      return json({ ...thread, lastMessage: { ...last, text:last.body } });
     }
     if (path.startsWith('threads/') && path.endsWith('/messages')) {
       const thread = path.split('/')[1];
@@ -256,6 +297,6 @@ export async function fixture(t: TestContext, online = true) {
     await reply(args.ref, '已核对。' + result.处理结果);
   };
   const ref = (n = 0) => JSON.parse(received[n].text).回复编号 as string;
-  return { dir, account, world, host, native, sent, after, received, streams, invoke, phase, grant, attachments, uploads, blobs, threads,
-    incoming, push, messages, pages, ref, reply, tool, packets, manageAndReply };
+  return { dir, account, accounts, auth, world, host, native, sent, after, received, streams, invoke, phase, grant, attachments, uploads, blobs, threads,
+    incoming, push, messages, pages, receipts, ref, reply, tool, packets, manageAndReply };
 }

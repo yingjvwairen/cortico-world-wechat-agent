@@ -7,7 +7,7 @@ import { NativeClient, segment, senderKey } from './native.ts';
 import type { ChatHost } from './media.ts';
 import type { Speech } from './av.ts';
 import { CallAudio } from './call-audio.ts';
-import type { ComputerRequests, ShareRequest } from './computer-requests.ts';
+import { purposeScope, type ComputerRequests, type ShareRequest } from './computer-requests.ts';
 import { cameras, RemoteVideo, VideoStage } from './video.ts';
 
 const callRef = { type: 'string', description: '微信通话事件中的通话编号' };
@@ -15,13 +15,17 @@ const rect = { type: 'array', items: { type: 'number', minimum: 0, maximum: 1 },
 export const CALL_TOOLS: Omit<ToolDef, 'handler'>[] = [
   {
     name: 'wechatagent_call_settings', tags: ['write'],
-    description: '无参数查聊天。仅 ref 核验电脑权限。由你结合上下文理解管理员原意，明确指令传 ref、mode=apply、chat 和一个权限开关，按回执用原 ref 文字答复，结果只送原发起人私聊。ask 仅提议待批，list 私聊查询，reject 拒绝相应申请。',
+    description: '管理人物与群聊记忆中的授权和通话偏好。查某人或群的有效权限用 mode=list、chat 和管理员本次发言的 ref。无参只查聊天。仅 ref 核验电脑请求。mode=scope 核验当前发言人的限定约定。阅读公开网页不调用。',
     parameters: { type: 'object', additionalProperties: false,
       properties: { chat: { type: 'string', description: '聊天编号、唯一名称，或本轮真实发言对应的“我”“本群”' },
-        mode: { type: 'string', enum: ['apply','ask','reject','list'], description: 'apply 和 reject 必须是当前管理员的明确指令。省略时仅申请。' },
+        mode: { type: 'string', enum: ['apply','ask','reject','list','scope'], description: 'list、apply、reject 都必须传管理员本轮 ref。scope 传受托人本轮 ref。ask 只提议待批。' },
+        scope: { type:'string',maxLength:560,description:'管理员用 apply 写入一项自然语言约定。明确资源、允许用途、限制和接收范围。' },
+        until: { type:'string',description:'约定截止时间，ISO 8601 带时区。仅限时授权填写。' },
+        removeScope: {type:'string',description:'管理员撤销一条约定，用 list 加 chat 查询对应编号。'},
+        grant: {type:'string',description:'mode=scope 可选。只核验本轮该发言人的指定约定，省略返回本次有效约定。'},
         filter: { type: 'string', enum: ['admin','computer','payment','voice','video'], description: '仅 list 可用，筛选开启该权限的聊天。' },
         voice: { type: 'boolean' }, video: { type: 'boolean' },
-        ref: { type: 'string', description: '本轮原始微信回复编号或通话发言编号。仅传 ref 核验电脑操作。申请授权用管理员原始发言编号。' },
+        ref: { type: 'string', description: '发起人本次回复编号或通话发言编号。查询授权时使用提问者的编号，不能用被查询人的编号。' },
         computer: { type: 'boolean', description: '单独管理好友或全群的电脑权限。群授权仅限本群，含新成员。微信申请需管理员 ref，本机申请不传 ref，须在本机确认。' },
         payment: { type: 'boolean', description: '支付权限，需有电脑权限。' },
         admin: { type: 'boolean', description: '给已接入好友授予或撤销全部权限，含支付和管理其他管理员。不能给群设置管理员。' } } },
@@ -123,7 +127,8 @@ export class Calls {
     private readonly speech: Speech, private readonly petPort: number,
     private readonly identify?: (peer: Peer, sender: string) => Manager | undefined,
     private readonly handleSpeech?: (peer: Peer, sender: string, text: string, started: number) => Promise<boolean>,
-    private readonly computer?: ComputerRequests) {
+    private readonly computer?: ComputerRequests,
+    private readonly noteRefs?: (peer:Peer, sender?:string)=>object) {
     this.route = '/accounts/' + segment(account) + '/calls/current';
   }
 
@@ -163,6 +168,7 @@ export class Calls {
           continue;
         }
         await this.emit(invitation.kind ? '来电' : '群通话邀请', {
+          ...this.noteRefs?.(invitation.peer,invitation.caller),
           会话: invitation.peer.name, 邀请人标识: invitation.caller, 类型: invitation.kind ?? '群语音或视频',
           邀请人匹配管理员账号: this.identify?.(invitation.peer, invitation.caller)?.name,
           允许自主决定: true, 邀请编号: invitation.ref,
@@ -426,7 +432,7 @@ export class Calls {
       const bytes = a.peer.kind === 'group' ? (speaker && a.conferenceVideo?.get(speaker)?.snapshot()) : a.remote?.snapshot();
       await this.notice(a, '对方说话', { 转写: text, 发言人: contact || '未确认', 参与者编号: speaker,
         管理员账号: manager?.name, 待确认申请数: manager?.pending, 发言编号: computer ? speechRef : undefined,
-        ...(computer && { 可核验电脑操作: true }), 可申请名单变更: !!computer && !!manager && started >= manager.since }, bytes ? [
+        ...this.noteRefs?.(a.peer,contact), ...(this.computer?.scopeFields(computer ? speechRef : undefined) ?? purposeScope(false)), 可申请名单变更: !!computer && !!manager && started >= manager.since }, bytes ? [
         { bytes, mime: 'image/jpeg', fallbackText: '对方说话时的视频画面' },
       ] : undefined, contact, computer ? speechRef : undefined);
     }, failed);

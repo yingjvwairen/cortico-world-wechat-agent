@@ -7,6 +7,7 @@ interface Chat { id: string; kind: string; name: string }
 type Request = {
   started: number; current: () => boolean; confirm: (signal: AbortSignal) => Promise<boolean>;
   role: string; sender: string; peer: Chat; approved?: string; used?: boolean;
+  scopeIds?: string[];
   groupText?: string;
   payment?: { grant: string; original: string };
   callRef?: string;
@@ -23,6 +24,15 @@ export const operations = {
   payment: '单笔付款', desktop: '共享桌面', camera: '共享摄像头',
 };
 const noCharge = '不含付款、转账或自动扣款。';
+
+// Capability metadata describes the scope, not the user's intent. Only the
+// model can tell whether opening a browser is research or an account action.
+export function purposeScope(eligible: boolean) {
+  return {
+    公开信息查询: '直接阅读公开网页，包括使用浏览器。跳过电脑权限核验。',
+    ...(eligible && { 可核验电脑操作: true, 核验适用范围: '仅限查看本机或私有资料、操作账号或执行有外部影响的任务' }),
+  };
+}
 
 const lifetime = 600000;
 type Review = { marker: string; cursor: number; request: Request };
@@ -78,17 +88,19 @@ export class ComputerRequests {
   offer(ref: string, peer: Chat, sender: string, started: number, valid: () => boolean,
     confirm: Request['confirm'] = async () => true, original = '', callRef?: string) {
     const permission = this.policy.computerFor(peer, sender, started);
-    if (!permission || !valid()) return false;
+    const scopeIds=this.policy.scopesFor(peer,sender,started).map(s=>s.id);
+    if ((!permission && !scopeIds.length) || !valid()) return false;
     for (const [key, item] of this.waiting) if (Date.now() - item.started > 600000) this.waiting.delete(key);
     if (this.waiting.size >= 128) this.waiting.delete(this.waiting.keys().next().value!);
     const current = () => {
       const active = this.policy.computerFor(peer, sender, started);
+      if (!permission) return valid() && this.policy.scopesFor(peer,sender,started).some(s=>scopeIds.includes(s.id));
       return valid() && active?.role === permission.role && active.since === permission.since && active.grantId === permission.grantId;
     };
     const grant = this.policy.paymentFor(peer, sender, started);
-    this.waiting.set(ref, { started, current, confirm, role: permission.role, peer, sender,
+    this.waiting.set(ref, { started, current, confirm, role: permission?.role ?? '限定授权', peer, sender, scopeIds,
       payment: grant ? { grant, original } : undefined,
-      callRef, groupText: permission.role === '获电脑授权的群成员' ? original.trim() : undefined });
+      callRef, groupText: permission?.role === '获电脑授权的群成员' ? original.trim() : undefined });
     return true;
   }
 
@@ -138,11 +150,29 @@ export class ComputerRequests {
     this.endTurn();
   }
 
-  private async checked(ref: string, signal: AbortSignal) {
+  scopeFields(ref?:string) {
+    const r=ref ? this.waiting.get(ref) : undefined;
+    return {...purposeScope(!!r && r.role!=='限定授权'),
+      ...(r?.scopeIds?.length && { 有限定授权:true })};
+  }
+
+  async verifyScope(ref:string, grant:unknown, signal:AbortSignal) {
+    const request=await this.checked(ref,signal,true);
+    if (request.approved || !request.scopeIds?.length) throw new Error('当前发言没有可用约定。');
+    const candidates=this.policy.scopesFor(request.peer,request.sender,request.started).filter(g=>
+      request.scopeIds!.includes(g.id) && (grant===undefined || grant===g.id));
+    if (!candidates.length || !request.current() || this.delivered.get(ref)!==request) throw new Error('约定已过期、撤销或不属于本次请求。');
+    return JSON.stringify({ 限定授权核验:'通过',编号:ref,
+      适用对象:request.peer.kind==='group'?'当前群内':'该好友私聊',
+      有效约定:candidates.map(g=>({编号:g.id,范围:g.text,截至:g.expires ? new Date(g.expires).toISOString():undefined})),
+      边界:'仅在匹配约定的范围内处理当前请求。没有授予通用电脑操作、付款、账号管理、权限变更、画面共享或文件外发权限。' });
+  }
+
+  private async checked(ref: string, signal: AbortSignal, limited = false) {
     const request = this.delivered.get(ref);
-    const denied = '未通过电脑操作核验。请勿执行，等待本机使用者或获授权账号直接提出新请求。';
+    const denied = '未通过电脑操作核验，不能执行需要此权限的任务。单纯阅读公开网页不需要这项权限。';
     signal.throwIfAborted();
-    if (!request?.current()) throw new Error(denied);
+    if (!request?.current() || (!limited && request.role==='限定授权')) throw new Error(denied);
     const confirmed = await request.confirm(signal);
     signal.throwIfAborted();
     if (!confirmed || this.delivered.get(ref) !== request || !request.current()) throw new Error(denied);
@@ -179,7 +209,7 @@ export class ComputerRequests {
 
   private async resolvePayment(ref: string, request: Request, args: Record<string, unknown>, signal: AbortSignal, review?: Review) {
     const grant = this.payment(request);
-    if (!grant) throw new Error('本条没有有效支付权限。请检查该聊天的支付开关，开启后只接受新请求。');
+    if (!grant) throw new Error('本条没有有效支付权限。请核对当前聊天的授权，获得授权后只接受新请求。');
     if (this.reviews.has(ref) && !review && args.mode !== 'review') throw new Error('请等待本次只读核单回执并使用原核单标记。');
     if (args.mode === 'review') {
       if (!this.events || args.order || args.amount || args.payee || args.contextRefs || args.review) {

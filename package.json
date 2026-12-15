@@ -1,7 +1,7 @@
 {
   "name": "cortico-world-wechat-agent",
-  "version": "0.3.0",
-  "description": "在微信私聊和群聊里与 Coopanion 桌宠对话，收发多媒体、接听音视频通话、查询历史，按聊天授权管理微信和电脑操作。使用非官方客户端，仅支持 Windows x64。",
+  "version": "0.4.3",
+  "description": "在微信私聊和群聊中与 Coopanion 桌宠对话，收发多媒体，接听语音和视频通话。支持切换账号、搜索本机聊天记录，按好友和群聊约定权限。使用非官方客户端，仅支持 Windows x64。",
   "type": "module",
   "license": "MIT",
   "author": {
@@ -43,11 +43,13 @@
     "displayName": "微信助手",
     "tags": [
       "im",
+      "memory",
       "voice",
       "video",
       "computer-use",
       "local",
       "experimental",
+      "internal-state",
       "external-setup",
       "high-cost",
       "sensitive-data",
@@ -66,11 +68,11 @@
     "locales": {
       "zh": {
         "displayName": "微信助手",
-        "description": "在微信私聊和群聊里与 Coopanion 桌宠对话，收发多媒体、接听音视频通话、查询历史，按聊天授权管理微信和电脑操作。使用非官方客户端，仅支持 Windows x64。"
+        "description": "在微信私聊和群聊中与 Coopanion 桌宠对话，收发多媒体，接听语音和视频通话。支持切换账号、搜索本机聊天记录，按好友和群聊约定权限。使用非官方客户端，仅支持 Windows x64。"
       },
       "en": {
         "displayName": "WeChat Assistant",
-        "description": "Chat with your Coopanion pet in WeChat conversations and groups. Exchange media, take calls, search chat history and manage WeChat and computer permissions per chat. Unofficial client for Windows x64."
+        "description": "Chat with your Coopanion pet in WeChat direct and group chats. Share media, take voice and video calls, switch accounts, search local history and set permissions per chat. Unofficial client for Windows x64."
       }
     }
   },

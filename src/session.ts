@@ -1,3 +1,5 @@
+import { Timeline } from './timeline.ts';
+import { AccessNotes, type StoredPolicy } from './access-notes.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -7,7 +9,7 @@ import { Media, labels, mediaKind, normalizeReceipt, type ChatHost, type MediaJo
 import type { Speech } from './av.ts';
 import { Calls } from './calls.ts';
 import { CallPolicy, migratePolicy, retainPolicy, type PolicyState } from './call-policy.ts';
-import { ThreadHistory } from './history.ts';
+import { linkFields, ThreadHistory } from './history.ts';
 import { ComputerRequests } from './computer-requests.ts';
 import { packetInfo, packetResult, packetUnknown } from './red-packets.ts';
 import { SocialTools } from './social.ts';
@@ -35,7 +37,8 @@ interface ReplySource {
   handles?: string[];
   attachmentHashes?: string[];
   pendingMedia?: { cursor: string; createdAt: string; adminGrant?: string };
-  attempt?: { digest: string; state: string; id?: string };
+  attempt?: { digest: string; state: string; id?: string; at?: number; hidden?: boolean;
+    problem?: 'unknown'|'unavailable'|'missing'|'mismatch'; checked?: number };
 }
 
 interface Checkpoint {
@@ -51,14 +54,16 @@ interface Checkpoint {
 const hash = (parts: unknown[]) => createHash('sha256').update(JSON.stringify(parts)).digest('hex');
 const printable = (value: string) => value.replace(/[\u0000-\u001f\u007f]/g, ' ').slice(0, 96);
 const isThread = (thread: Thread) => thread.kind === 'direct' || thread.kind === 'group';
-const finished = (state: string) => ['accepted', 'failed', 'cancelled', 'partial', 'expired'].includes(state);
+const finished = (state: string) => ['accepted', 'failed', 'cancelled', 'partial', 'expired', 'unsupported'].includes(state);
 
 export function messageText(message: Message) {
   if (message.summary?.kind === 'red_packet') return '[微信红包] ' + printable(message.summary.greeting || '');
   if (message.summary?.kind === 'split_bill') return '[群收款] ' + printable(message.summary.title || '');
   if (message.summary?.kind === 'transfer') return '[微信转账] ' +
     printable([message.summary.amountText, message.summary.status, message.summary.memo].filter(Boolean).join(' · '));
-  if (message.link) return ['[微信分享]', message.link.title, message.link.description, message.link.url].filter(Boolean).join(' ');
+  if (message.link && (message.type === 49 || !message.body)) {
+    return ['[微信分享]', message.link.title, message.link.description, message.link.url || message.body].filter(Boolean).join(' ');
+  }
   const labels: Record<number, string> = {
     3: '图片', 34: '语音', 43: '视频', 47: '表情', 49: '分享或文件', 10000: '微信通知',
   };
@@ -73,6 +78,8 @@ function receiptText(state: string) {
     case 'cancelled': return '发送已取消。';
     case 'partial': return '部分内容已发送，请查看微信，勿重复提交。';
     case 'expired': return '发送任务已过期。';
+    case 'unsupported': return '微信组件不支持发送此类型。';
+    case 'running':
     case 'preparing':
     case 'uploading':
     case 'queued':
@@ -92,6 +99,7 @@ export class ChatSession {
   private readonly historyReader: ThreadHistory;
   readonly calls: Calls;
   readonly policy: CallPolicy;
+  readonly notes: AccessNotes;
   readonly computer: ComputerRequests;
   private readonly social: SocialTools;
   private readonly activeMedia = new Set<string>();
@@ -101,7 +109,9 @@ export class ChatSession {
   received = 0;
   problem = '';
   expired = false;
-  lastReceipt = '';
+  private lastReceipt?: { ref: string; text: string };
+  private readonly timeline: Timeline;
+  private checking?: Promise<{ time:number; total:number; accepted:number; ended:number; problems:number; review:number }>;
 
   constructor(
     private readonly api: NativeClient,
@@ -111,6 +121,7 @@ export class ChatSession {
     private readonly host: ChatHost,
     speech: Speech,
     petPort: number,
+    workspace: string,
   ) {
     if (!account.authenticated || !account.ownUsername) throw new Error('等待微信确认账号。');
     this.prefix = '/accounts/' + segment(account.id);
@@ -126,17 +137,38 @@ export class ChatSession {
     if (this.state.binding !== binding || !/^\d{1,20}$/.test(this.state.cursor) ||
         !Array.isArray(this.state.grants) || !Array.isArray(this.state.sources) ||
         typeof this.state.send !== 'boolean') throw new Error('微信同步记录损坏，请核对数据目录。');
-    if (this.state.callPolicy?.version !== 2) {
+    const previous = this.state.callPolicy as PolicyState | StoredPolicy | undefined;
+    const saved = previous?.version === 3 ? previous : undefined;
+    this.notes = new AccessNotes(workspace,binding,saved,()=>{
+      const state=this.state.callPolicy!;
+      this.save({...this.state,callPolicy:{...state,revision:randomUUID(),pending:[]}});
+    });
+    if (saved) {
+      this.notes.attach(this.state.grants);
+      this.state.callPolicy = { version:2, revision:saved.revision, pending:saved.pending,
+        reviewAdmin:saved.reviewAdmin, rules:[] };
+    } else {
       const ids = this.state.autonomousCalls ?? [];
-      this.state.callPolicy = migratePolicy(this.state.callPolicy ?? { rules: this.state.grants
-        .filter(g => ids.includes(g.id)).map(g => ({ id: g.id, voice: true, video: true })) }, this.state.grants);
+      const legacy = previous?.version === 2 ? previous : migratePolicy(this.state.callPolicy ?? {
+        rules:this.state.grants.filter(g=>ids.includes(g.id)).map(g=>({id:g.id,voice:true,video:true})),
+      },this.state.grants);
+      this.notes.attach(this.state.grants,legacy.rules);
+      this.state.callPolicy = {...legacy, rules:[],pending:[],revision:randomUUID()};
       delete this.state.autonomousCalls;
       this.save(this.state);
     }
+    this.timeline = new Timeline(api, account.id, () => this.changing ? [] : this.state.grants, this.signal);
     this.policy = new CallPolicy(() => this.state.send ? this.state.grants : [],
-      () => this.state.callPolicy!, callPolicy => {
-        this.save({ ...this.state, callPolicy });
+      () => this.notes.view(this.state.callPolicy!, this.state.grants), (callPolicy,by) => {
+        const before=this.notes.view(this.state.callPolicy!, this.state.grants);
+        this.notes.transaction(() => {
+          this.notes.update(this.state.grants, before.rules, callPolicy.rules, by);
+          this.save({ ...this.state, callPolicy: {...callPolicy,rules:[]} });
+        });
         this.computer.recheck();
+      }, id => {
+        const peer=this.state.grants.find(p=>p.id===id);
+        return peer && this.notes.rule(peer);
       });
     this.computer = new ComputerRequests(this.policy, host.store);
     this.calls = new Calls(api, account.id, () => this.policy.peers(), host, speech, petPort,
@@ -149,13 +181,25 @@ export class ChatSession {
         if (!result) return false;
         await this.notifyDecision(sender, result, randomUUID());
         return true;
-      }, this.computer);
+      }, this.computer, (peer, sender) => this.noteRefs(peer.id,sender));
+  }
+
+  private noteRefs(peerId:string, sender?:string) {
+    const peer=this.state.grants.find(p=>p.id===peerId);
+    const person=this.state.grants.find(p=>p.id===sender && p.kind==='direct');
+    return { 人物记忆: person && this.notes.path(person),
+      群聊记忆: peer?.kind==='group' ? this.notes.path(peer) : undefined };
+  }
+
+  pendingNoteChanges() {
+    const peers=this.state.send ? this.state.grants : [];
+    return { drafts:this.notes.drafts(peers) };
   }
 
   private save(next: Checkpoint) {
     const tmp = this.file + '.' + randomUUID() + '.tmp';
     try {
-      writeFileSync(tmp, JSON.stringify(next), { flag: 'wx', mode: 0o600, flush: true });
+      writeFileSync(tmp, JSON.stringify({ ...next, callPolicy:this.notes.checkpoint(next.callPolicy!) }), { flag: 'wx', mode: 0o600, flush: true });
       renameSync(tmp, this.file);
       this.state = next;
     } finally {
@@ -165,18 +209,60 @@ export class ChatSession {
 
   snapshot() {
     const { grants, send, binding, sources } = this.state;
-    const pending = sources.filter(row => row.attempt && !finished(row.attempt.state));
+    const pending = sources.filter(row => row.attempt && !row.attempt.hidden && !finished(row.attempt.state));
     return {
       binding, send, grants: grants.map(({ id, name, kind }) => ({ id, name, kind })),
       received: this.received, problem: this.problem, expired: this.expired,
-      lastReceipt: this.lastReceipt, pending: pending.length,
+      lastReceipt: this.lastReceipt?.text ?? '', pending: pending.length, timelineVersion:this.timeline.version,
+      outstanding: pending.map(row => {
+        const a=row.attempt!;
+        const dest=row.privateRecipient ?? row.threadId;
+        const review=a.state==='needs_review';
+        const reason = a.problem==='mismatch' ? '回执与账号、聊天或发送编号不一致，未改动发送状态。' :
+          a.problem==='missing' ? '微信组件中找不到这条回执，请在微信里核对。' :
+          a.problem==='unavailable' ? '本次查询未完成，请稍后重试。' :
+          review ? '微信未确认是否发送成功，请对照聊天记录。' : '仍在等待微信返回发送结果。';
+        return {ref:row.ref, thread:dest, name:grants.find(g=>g.id===dest)?.name || '已接入会话',
+          time:a.at ?? row.createdAt, checked:a.checked, review, reason, canLocate:row.threadId===dest && !row.recalled};
+      }).reverse(),
     };
   }
 
   private get signal() { return this.controller.signal; }
 
+  async records(method:string, args:unknown[]) {
+    const [binding,thread,search,cursor,ref]=args;
+    const check=()=>{
+      this.signal.throwIfAborted();
+      if (this.changing || binding!==this.state.binding) throw new Error('账号已变化，请刷新会话。');
+    };
+    check();
+    if (method==='conversations') return this.timeline.conversations();
+    if(method!=='messages') throw new Error('未知记录操作。');
+    const source=typeof ref==='string'?this.source(ref):undefined;
+    if(ref!=null && (!source?.attempt || finished(source.attempt.state) || source.attempt.hidden ||
+      (source.privateRecipient && source.privateRecipient!==source.threadId))) throw new Error('这条回执已变化，请刷新。');
+    const page=await this.timeline.history(thread,search,cursor,source?{
+      thread:source.threadId, message:source.messageId}:undefined);
+    check();
+    return page;
+  }
+
+  acknowledge(binding:unknown,ref:unknown) {
+    if(this.changing || binding!==this.state.binding || typeof ref!=='string') throw new Error('请重新打开当前账号。');
+    const row=this.sourceForReceipt(ref);
+    if(!row || row.attempt?.state!=='needs_review' || this.sending.has(ref)) throw new Error('回执状态已变化，请刷新。');
+    row.attempt.hidden=true;
+    this.save(this.state);
+    if (this.lastReceipt?.ref === ref) this.lastReceipt = undefined;
+    this.timeline.changed();
+  }
+
+  private sourceForReceipt(ref:string) { return this.state.sources.find(r=>r.ref===ref); }
+
   endTurn() {
     this.computer.endTurn();
+    this.historyReader.endTurn();
     this.social.endTurn();
   }
 
@@ -184,17 +270,28 @@ export class ChatSession {
     if (this.changing || this.expired) throw new Error('请先核对微信连接与聊天范围。');
     return this.social.invoke(ref, args, signal, {
       admin: () => this.computer.adminRequest(ref, signal),
-      article: async () => {
+      inHistory: id => !!this.historyReader.article(ref, id),
+      article: async (id) => {
         const source = this.source(ref);
+        const card = id === undefined ? undefined : this.historyReader.article(ref, id);
         const check = () => {
           signal.throwIfAborted();
           if (this.changing || this.source(ref) !== source) throw new Error('消息来源已变化。');
+          if (id !== undefined && (!card || card.thread !== source.threadId || card !== this.historyReader.article(ref, id) ||
+              this.state.sources.some(row => row.threadId === source.threadId && row.messageId === id && row.recalled))) {
+            throw new Error('文章已撤回或来源变化，请重新查看本聊天历史。');
+          }
         };
-        const msg = await this.readMessage(source.messageId, source.threadId, signal);
         check();
-        if (msg.type !== 49 || msg.recall || msg.direction !== 'incoming' || msg.serverId !== source.serverId) {
-          throw new Error('不是可读取的原始文章。');
+        const msg = await this.readMessage(id ?? source.messageId, source.threadId, signal);
+        check();
+        if (msg.recall || (card ? !this.historyReader.matchesArticle(ref, msg)
+            : msg.direction !== 'incoming' || msg.serverId !== source.serverId)) throw new Error('文章来源已变化。');
+        const kind = linkFields(msg).链接类型;
+        if (kind === '文本网址' || kind === '网页分享卡片') {
+          throw new Error('此消息是普通网址。阅读公开内容可直接使用浏览器，无需电脑操作核验。若要操作账号或查看私有内容，请按实际任务核验权限。');
         }
+        if (msg.type !== 49) throw new Error('此编号没有公众号文章卡片。提到之前的链接时，先查原聊天历史。');
         return { id: msg.id, check };
       },
       stage: (handle, name) => {
@@ -210,11 +307,19 @@ export class ChatSession {
 
   async setCallPolicy(method: string, args: unknown[]) {
     if (this.changing || !this.state.send || args[0] !== this.state.binding) {
-      throw new Error('账号或聊天范围已变化，请重新打开通话页。');
+      throw new Error('账号或聊天范围已变化，请重新打开「聊天与通话」页。');
     }
     this.signal.throwIfAborted();
     if (method === 'policy') this.policy.update(args[1], args[2], args[3], args[4]);
-    else this.policy.decide(args[1], args[2]);
+    else if (method === 'adopt') {
+      const peer=this.state.grants.find(p=>p.id===args[2]);
+      if (!peer || this.state.callPolicy!.revision!==args[1]) throw new Error('记录已变化，请重新打开。');
+      this.notes.transaction(()=>{
+        this.notes.confirm(peer,args[3]);
+        this.save({...this.state,callPolicy:{...this.state.callPolicy!,pending:[],revision:randomUUID()}});
+      });
+      this.computer.recheck();
+    } else this.policy.decide(args[1], args[2]);
     await this.calls.recheck();
     return this.calls.snapshot();
   }
@@ -271,10 +376,14 @@ export class ChatSession {
     const { ref, mode, ...request } = args;
     if (typeof ref === 'string' && mode === undefined && !Object.keys(request).length) return this.computer.verify(ref, signal);
     if (ref !== undefined && typeof ref !== 'string') throw new Error('需要有效的管理员原发言编号。');
+    if (mode === 'scope') {
+      if (typeof ref!=='string' || Object.keys(request).some(k=>k!=='grant')) throw new Error('请使用当前发言编号和约定编号。');
+      return this.computer.verifyScope(ref,request.grant,signal);
+    }
     const owner = typeof ref === 'string' ? await this.computer.manager(ref, signal) : undefined;
     owner?.check();
     if (mode !== undefined && mode !== 'ask') {
-      if (!owner || typeof ref !== 'string') throw new Error('需要已核验的管理员本轮原始发言。');
+      if (!owner || typeof ref !== 'string') throw new Error('请传入管理员本轮原始发言的 ref。查询权限也需要提问者的回复编号或通话发言编号。');
       const source = this.state.sources.find(s => s.ref === ref);
       if (source?.attempt || this.sending.has(ref)) throw new Error('这条消息已有回复，不能更改管理结果的投递范围。');
       if (mode !== 'list') owner.consume();
@@ -300,8 +409,8 @@ export class ChatSession {
         ['queued', 'submitting', 'accepted'].includes(receipt.state);
     }));
     return proposal.info + (notifications.some(r => r.status === 'fulfilled' && r.value)
-      ? privileged ? '已私聊通知管理员。' : '已向授权人提交微信私聊通知。'
-      : '微信通知未确认，可在本机通话页处理。');
+      ? privileged ? '已私聊通知管理员。' : '已向管理员提交微信私聊通知。'
+      : '微信通知未确认，可在本机「聊天与通话」页处理。');
   }
 
   async list(search: string, cursor: string) {
@@ -371,11 +480,16 @@ export class ChatSession {
       const sources = restart ? [] : this.state.sources.filter(row => ids.includes(row.threadId) && (!row.privateRecipient || ids.includes(row.privateRecipient)))
         .map(row => send ? row : { ...row, replyAllowed: false });
       const policy = this.state.callPolicy!;
-      this.save({ ...this.state, grants, sources, send: send && grants.length > 0,
-        callPolicy: retainPolicy(policy, ids, send),
-        cursor: restart ? boundary.nextCursor : this.state.cursor });
+      const kept=retainPolicy(this.notes.view(policy,this.state.grants),ids,send);
+      this.notes.transaction(()=>{
+        this.notes.attach(grants);
+        this.save({ ...this.state, grants, sources, send:send && grants.length>0,
+          callPolicy:{...kept,rules:[]},cursor: restart ? boundary.nextCursor : this.state.cursor });
+      });
       this.expired = false;
       this.computer.invalidate();
+      this.timeline.reset();
+      this.historyReader.endTurn();
       this.social.endTurn();
       this.problem = '';
       this.start();
@@ -456,7 +570,9 @@ export class ChatSession {
     }
     const grant = this.state.grants.find(g => g.id === data.threadId);
     if (grant && BigInt(cursor) > BigInt(grant.after)) {
+      if (event.kind.startsWith('message.')) this.timeline.changed();
       if (event.kind === 'message.recalled') {
+        this.historyReader.forgetArticle(grant.id, data.messageId, data.serverId);
         const original = this.state.sources.find(row => row.threadId === grant.id &&
           (data.messageId ? row.messageId === data.messageId : row.serverId && row.serverId === data.serverId));
         if (original) {
@@ -637,11 +753,14 @@ export class ChatSession {
     const fields = {
       发送者: printable(name), 发送者标识: sender, 回复编号: source.ref,
       内容: body.length > 6000 ? body.slice(0, 6000).replace(/[\uD800-\uDBFF]$/, '') : body,
+      ...linkFields(msg),
       ...(body.length > 6000 && { 正文未完: true }),
       允许回复: source.replyAllowed && this.state.send,
       ...(packet && { 红包: { ...packet, 可查询: !!source.packet, 可尝试领取: !!source.packet?.openable } }),
       ...(identity && { 管理员账号: identity.name, 待确认申请数: identity.pending }),
-      ...(computer && { 可核验电脑操作: true }),
+      ...this.noteRefs(grant.id,sender ?? undefined),
+      ...(!notification && (msg.type === 1 || msg.type === 34 || msg.link?.url) &&
+        this.computer.scopeFields(computer ? source.ref : undefined)),
       ...(computer && callRef && { 通话编号: callRef }),
       ...(computer && identity && { 可申请名单变更: true }),
       ...(kind && { 附件类型: labels[kind], 附件状态: blobs?.length ? '已附原件' : '原件暂不可用，可调用读取附件工具' }),
@@ -798,7 +917,7 @@ export class ChatSession {
         threadId, text, ...(quote && { quote: { messageId: source.messageId, serverId: source.serverId } }),
       };
       // Persist before dispatch. A lost HTTP response only permits a lookup with this same key.
-      source.attempt = { digest, state: 'submitting' };
+      source.attempt = { digest, state: 'submitting', at:Date.now() };
       this.save(this.state);
       let receipt: SendReceipt;
       try {
@@ -818,32 +937,79 @@ export class ChatSession {
     }
   }
 
-  private recordReceipt(source: ReplySource, receipt?: SendReceipt) {
-    if (source.attempt && finished(source.attempt.state)) return receiptText(source.attempt.state);
-    if (receipt && (!receipt.id || receipt.accountId !== this.account.id || receipt.destination !== (source.privateRecipient ?? source.threadId) ||
-        (source.attempt?.id && source.attempt.id !== receipt.id))) {
-      throw new Error('回执与原聊天不一致，请人工核对。');
-    }
-    const state = receipt?.state || 'needs_review';
-    if (source.attempt) {
-      source.attempt.state = state;
-      if (receipt?.id) source.attempt.id = receipt.id;
-    }
-    this.lastReceipt = receiptText(state);
-    if (!this.signal.aborted) this.save(this.state);
-    return this.lastReceipt;
+  // A late update can settle a hidden send, but must not put it back on the account card.
+  private receiptFeedback(source: ReplySource, text: string) {
+    if (!source.attempt?.hidden) this.lastReceipt = { ref: source.ref, text };
+    return text;
+  }
+
+  private recordReceipt(source: ReplySource, receipt: SendReceipt, checked=false) {
+    const a=source.attempt;
+    if (!a || finished(a.state)) return receiptText(a?.state ?? '');
+    if (!receipt.id || receipt.accountId!==this.account.id || receipt.destination!==(source.privateRecipient ?? source.threadId) ||
+        (a.id && a.id!==receipt.id)) throw new Error('回执与原聊天不一致，请人工核对。');
+    a.state=receipt.state || 'needs_review';
+    a.id=receipt.id;
+    if(receipt.createdAt && Number.isFinite(Date.parse(receipt.createdAt))) a.at=Date.parse(receipt.createdAt);
+    a.problem=a.state==='needs_review'?'unknown':undefined;
+    if (checked) a.checked=Date.now();
+    if (!this.signal.aborted && this.state.sources.includes(source)) this.save(this.state);
+    if (finished(a.state)) this.timeline.changed();
+    return this.receiptFeedback(source, receiptText(a.state));
   }
 
   private async lookup(source: ReplySource, signal: AbortSignal) {
-    const path = this.prefix + '/sends/by-idempotency-key?key=coo-' + source.ref;
-    const receipt = await this.api.json<SendReceipt | MediaJob>(path, signal).catch(() => undefined);
-    return this.recordReceipt(source, receipt && normalizeReceipt(receipt));
+    const a=source.attempt!;
+    const paths=['/sends/by-idempotency-key?key=coo-'+source.ref];
+    if (a.id) paths.push('/sends/'+segment(a.id), '/media-jobs/'+segment(a.id));
+    let problem:'missing'|'unavailable'|'mismatch'='missing';
+    for (const path of paths) {
+      let receipt:SendReceipt;
+      try {
+        receipt=normalizeReceipt(await this.api.json<SendReceipt|MediaJob>(this.prefix+path,signal));
+      } catch(e) {
+        signal.throwIfAborted();
+        if (e instanceof NativeError && e.statusCode===404) continue;
+        problem='unavailable';
+        break;
+      }
+      signal.throwIfAborted();
+      if (finished(a.state)) return receiptText(a.state);
+      if (!receipt.id || receipt.accountId!==this.account.id || receipt.destination!==(source.privateRecipient ?? source.threadId) ||
+          (a.id && a.id!==receipt.id)) { problem='mismatch'; break; }
+      return this.recordReceipt(source,receipt,true);
+    }
+    // A failed read is not a new delivery result. Keep the id and allow later server updates.
+    if (!finished(a.state) && this.state.sources.includes(source)) {
+      a.problem=problem;
+      a.checked=Date.now();
+      if(!a.id || problem==='missing') a.state='needs_review';
+      this.save(this.state);
+    }
+    return this.receiptFeedback(source, finished(a.state) ? receiptText(a.state) : '本次未取得有效回执，请核对微信，勿重复发送。');
   }
 
-  async checkReceipts() {
-    for (const row of this.state.sources.filter(r => r.attempt && !finished(r.attempt.state)).slice(-20)) {
-      if (!this.sending.has(row.ref)) await this.lookup(row, this.signal);
-      this.signal.throwIfAborted();
-    }
+  checkReceipts() {
+    if(!this.checking) this.checking = this.reconcile().finally(()=>{this.checking=undefined;});
+    return this.checking;
+  }
+
+  private async reconcile() {
+    const rows=this.state.sources.filter(r=>r.attempt && !r.attempt.hidden && !finished(r.attempt.state));
+    let next=0;
+    await Promise.all(Array.from({length:Math.min(4,rows.length)},async()=>{
+      while(next<rows.length) {
+        const row=rows[next++];
+        this.signal.throwIfAborted();
+        if(!this.sending.has(row.ref) && !this.changing && this.state.sources.includes(row)) {
+          await this.lookup(row,this.signal);
+        }
+      }
+    }));
+    const states=rows.map(r=>r.attempt!);
+    return {time:Date.now(),total:rows.length,accepted:states.filter(a=>a.state==='accepted').length,
+      ended:states.filter(a=>finished(a.state) && a.state!=='accepted').length,
+      review:states.filter(a=>a.state==='needs_review').length,
+      problems:states.filter(a=>a.problem && a.problem!=='unknown').length};
   }
 }

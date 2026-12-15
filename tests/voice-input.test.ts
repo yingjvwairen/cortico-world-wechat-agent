@@ -69,7 +69,7 @@ async function setup(t: TestContext) {
 
 test('独立语音页保存识别和输出，令牌不回显、不串用，识别测试用合成样音', async t => {
   const f = await setup(t);
-  assert.deepEqual(f.world.webUi().panels?.map(p => p.title), ['微信', '通话', '语音配置']);
+  assert.deepEqual(f.world.webUi().panels?.map(p => p.title), ['微信', '聊天与通话', '语音配置']);
   await f.speech('voiceSettings', { ...f.options, model: 'test-output', voice: '', token: 'output-only' });
   const input = await f.speech('inputSettings');
   assert.deepEqual(input, { local: true, port: f.port, model: 'whisper-1', authenticated: true });

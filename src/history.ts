@@ -9,6 +9,25 @@ const MAX_CURSORS = 64;
 const lifetime = 30 * 60_000;
 const expired = '历史查询已过期或不属于这条消息，请用原回复编号重新查询。';
 
+// A pasted URL and an Official Account share can point to the same page. Only
+// the native share carries the article record expected by getMessageArticle.
+export function linkFields(message: Message) {
+  if (message.type === 49 && message.link?.url) {
+    try {
+      const url = new URL(message.link.url);
+      if (url.protocol !== 'http:' && url.protocol !== 'https:') return {};
+      if (url.hostname === 'mp.weixin.qq.com' && !url.username && !url.password && !url.port) {
+        return { 链接类型: '公众号文章卡片', 文章消息ID: message.id };
+      }
+      return { 链接类型: '网页分享卡片' };
+    } catch { return {}; }
+  }
+  if ((message.type === 1 || message.type === 49) && /https?:\/\/[^\s<>]+/iu.test(message.body ?? '')) {
+    return { 链接类型: '文本网址' };
+  }
+  return {};
+}
+
 interface Position {
   id: string;
   serverId: string | null;
@@ -55,6 +74,32 @@ function prefixLength(text: string, budget: number) {
 export class ThreadHistory {
   // Only keep paging positions, never chat bodies. Tokens are scoped to this signed-in session.
   private readonly cursors = new Map<string, Continuation>();
+  private readonly articles = new Map<string, { id: string; thread: string; server: string | null; digest: string }>();
+
+  endTurn() { this.articles.clear(); }
+
+  forgetArticle(thread: string, id?: string, server?: string) {
+    for (const [key, card] of this.articles) {
+      if (card.thread === thread && (id ? id === card.id : server && card.server === server)) this.articles.delete(key);
+    }
+  }
+
+  article(ref: string, id: string) {
+    return this.articles.get(JSON.stringify([ref, id]));
+  }
+
+  private noteArticle(ctx: Context, message: Message) {
+    if (linkFields(message).链接类型 !== '公众号文章卡片') return;
+    const key = JSON.stringify([ctx.ref, message.id]);
+    if (this.articles.size >= MAX_HISTORY_LIMIT * 2) this.articles.delete(this.articles.keys().next().value!);
+    this.articles.set(key, { id: message.id, thread: ctx.thread, server: message.serverId, digest: fingerprint(message.link!.url!) });
+  }
+
+  matchesArticle(ref: string, message: Message) {
+    const record = this.article(ref, message.id);
+    return record && record.thread === message.threadId && record.server === message.serverId &&
+      linkFields(message).链接类型 === '公众号文章卡片' && record.digest === fingerprint(message.link!.url!);
+  }
 
   constructor(private readonly api: NativeClient, private readonly prefix: string, private readonly account: string) {}
 
@@ -134,7 +179,7 @@ export class ThreadHistory {
       }
       const body = ctx.text(m);
       if (entry.digest && entry.digest !== fingerprint(body)) throw new Error('这条消息已变化，请重新查询历史。');
-      const head = { 时间: m.createdAt, 发送者: m.direction === 'outgoing' ? '我' : m.senderId,
+      const head = { 时间: m.createdAt, 发送者: m.direction === 'outgoing' ? '我' : m.senderId, ...linkFields(m),
         前文编号: ctx.evidence?.(m), 管理员账号: ctx.manager(m), ...(entry.offset && { 接续上页: true }) };
       const text = body.slice(entry.offset ?? 0);
       const overhead = JSON.stringify({ ...head, 内容: '' }).length + 1;
@@ -157,7 +202,10 @@ export class ThreadHistory {
     ctx.check();
     const nextCursor = remaining.length || native ? this.remember({ ...pos, native, remaining }) : null;
     // A recall can arrive while a later spillover row is being fetched.
-    const visible = messages.filter(({ message }) => !ctx.recalled(message)).map(({ row }) => row);
+    const visible = messages.filter(({ message }) => !ctx.recalled(message)).map(({ row, message }) => {
+      this.noteArticle(ctx, message);
+      return row;
+    });
     return JSON.stringify({ messages: visible, nextCursor });
   }
 }

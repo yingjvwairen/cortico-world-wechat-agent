@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { NativeClient } from './native.ts';
 import { operationRequest, routeOf } from './native-ops.ts';
 
-type Page = { ref: string; privileged: boolean; result: string; start: number };
+type Page = { ref: string; privileged: boolean; articleId?: string; result: string; start: number };
 
 function sanitize(key: string, value: unknown) {
   if (/^(?:token|accessToken|apiToken|cookie|authorization|ticket|sessionKey|credentials?|password|refreshToken|encryptionKey|aesKey|privateKey|localPath|filePath)$/iu.test(key)) return undefined;
@@ -30,14 +30,15 @@ export class SocialTools {
 
   async invoke(ref: string, args: Record<string, unknown>, signal: AbortSignal, access: {
     admin(): Promise<() => void>;
-    article(): Promise<{ id: string; check: () => void }>;
+    article(id?: string): Promise<{ id: string; check: () => void }>;
+    inHistory?(id: string): boolean;
     stage(handle: string, name?: string): Promise<unknown>;
   }) {
     const { operation, ref: _, cursor, ...input } = args;
     if (cursor !== undefined) {
       const page = typeof cursor === 'string' && this.pages.get(cursor);
       if (!page || page.ref !== ref || operation !== undefined || Object.keys(input).length) throw new Error('请使用本轮原始 ref 和续读编号。');
-      const check = page.privileged ? await access.admin() : (await access.article()).check;
+      const check = page.privileged ? await access.admin() : (await access.article(page.articleId)).check;
       check();
       if (!this.pages.delete(String(cursor))) throw new Error('续读编号已使用。');
       return this.page(page);
@@ -45,8 +46,15 @@ export class SocialTools {
     if (typeof operation !== 'string' || routeOf(operation).mode !== 'action') {
       throw new Error('此操作不属于微信任务目录。');
     }
-    const sameArticle = operation === 'getMessageArticle' && Object.keys(input).length === 0;
-    const source = sameArticle ? await access.article() : undefined;
+    // Only the exact read operation can use a card returned for this question.
+    // Other paths, bodies and account-wide operations still need the original admin check.
+    const article = operation === 'getMessageArticle';
+    const path = input.path;
+    const articleId = article && Object.keys(input).length === 1 && path && typeof path === 'object' &&
+      Object.keys(path).length === 1 && 'id' in path && typeof path.id === 'string' && access.inHistory?.(path.id)
+      ? path.id : undefined;
+    const sameArticle = article && (Object.keys(input).length === 0 || articleId !== undefined);
+    const source = sameArticle ? await access.article(articleId) : undefined;
     const check = source?.check ?? await access.admin();
     check();
     if (operation === 'uploadSource') {
@@ -73,6 +81,6 @@ export class SocialTools {
     if ('blob' in response) return { text: '已取得微信原生附件。',
       blobs: [{ ...response.blob, name: operation, fallbackText: '微信附件 · ' + operation }] };
     const json = JSON.stringify(response, sanitize);
-    return json.length <= 6700 ? json : this.page({ ref, privileged: !sameArticle, result: json, start: 0 });
+    return json.length <= 6700 ? json : this.page({ ref, privileged: !sameArticle, articleId, result: json, start: 0 });
   }
 }

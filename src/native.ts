@@ -80,12 +80,21 @@ export interface SendReceipt {
   destination: string;
   state: string;
   serverId?: string | null;
+  createdAt?: string;
 }
 export interface Login {
   id: string;
   accountId: string;
   state: string;
-  result?: { qrGeneration?: number; qrAvailable?: boolean };
+  kind?: string;
+  result?: { qrGeneration?: number; qrAvailable?: boolean; code?: string };
+}
+export interface Logout {
+  id: string;
+  accountId: string;
+  kind: string;
+  state: string;
+  result?: { localCommitted?: boolean; remoteOutcome?: string };
 }
 export interface HubStatus {
   serverId: string;
@@ -164,6 +173,18 @@ export class NativeClient {
   async json<T>(path: string, signal: AbortSignal, body?: object, key?: string): Promise<T> {
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(12000)]);
     const response = await this.open(path, deadline, { body, key });
+    return JSON.parse((await bytes(response)).toString('utf8'));
+  }
+
+  async signOut(account: string, key: string, signal: AbortSignal): Promise<Logout> {
+    const response = await this.open('/accounts/' + segment(account) + '/logout',
+      AbortSignal.any([signal, AbortSignal.timeout(12000)]), { emptyPost: true, key });
+    return JSON.parse((await bytes(response)).toString('utf8'));
+  }
+
+  async cancelLogin(operation: Login, signal: AbortSignal): Promise<Login> {
+    const path = '/v1/accounts/' + segment(operation.accountId) + '/account-operations/' + segment(operation.id);
+    const response = await this.open(path, AbortSignal.any([signal, AbortSignal.timeout(12000)]), { method: 'DELETE' });
     return JSON.parse((await bytes(response)).toString('utf8'));
   }
 
