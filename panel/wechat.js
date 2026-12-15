@@ -261,7 +261,7 @@ function conversationPanel(ctx, shell, run) {
 
   const main=element('section','wca-thread');
   const head=element('div','wca-thread-head');
-  const back=smallButton('back','返回会话列表',()=>{layout.classList.remove('show-thread');list.querySelector('[aria-current="true"]')?.focus();});
+  const back=smallButton('back','返回会话列表',()=>{closePicker();layout.classList.remove('show-thread');list.querySelector('[aria-current="true"]')?.focus();});
   back.classList.add('wca-back');
   const identity=element('div','wca-contact');
   const actions=element('div','wca-toolbar');
@@ -286,7 +286,9 @@ function conversationPanel(ctx, shell, run) {
   jump.hidden=true;
   scroll.append(nav,messages);
   surface.append(scroll,activity,jump);
-  main.append(head,searchRow,notice,surface);
+  const picker=element('section','wca-invite');
+  picker.hidden=true;
+  main.append(head,searchRow,notice,surface,picker);
   layout.append(side,main);
   shell.append(layout);
 
@@ -331,6 +333,103 @@ function conversationPanel(ctx, shell, run) {
     list.scrollTop=top;
     footer.textContent='本机聊天记录 · 只读';
   }
+  let picking;
+  function closePicker() {
+    if (!picking) return;
+    const previous = picking;
+    picking = undefined;
+    picker.replaceChildren();
+    picker.hidden = true;
+    surface.hidden = false;
+    searchRow.hidden = !previous.search;
+    if (!ctx.signal.aborted) {
+      paintNotice();
+      scroll.scrollTop = previous.top;
+      showJump();
+      actions.querySelector('[aria-label="'+previous.label+'"]')?.focus();
+    }
+  }
+
+  async function chooseMembers(peer, kind, label) {
+    closePicker();
+    const state = { chat: peer.id, binding: status.binding, kind, label, search: !searchRow.hidden, top: scroll.scrollTop };
+    picking = state;
+    const valid = () => picking === state && !ctx.signal.aborted && selected === state.chat && state.binding === status.binding;
+    const selectedIds = new Set();
+    const title = element('strong', '', '邀请成员参加' + label);
+    const heading = element('div', 'wca-row');
+    const count = element('span', 'wca-detail');
+    count.setAttribute('role', 'status');
+    const field = searchBox('搜索群成员');
+    const memberList = element('div', 'wca-member-list');
+    const info = element('p', 'wca-detail', '正在读取本机群成员…');
+    const footer = element('div', 'wca-row');
+    const buttons = element('div', 'wca-buttons');
+    const cancel = button('取消');
+    cancel.onclick = closePicker;
+    const dial = button('发起' + label, true);
+    dial.onclick = () => {
+      if (!valid() || watching || dial.disabled) return;
+      const ids = [...selectedIds];
+      closePicker();
+      void run('dial', [state.chat, kind, state.binding, ids]);
+    };
+    const update = () => {
+      count.textContent = '已选 ' + selectedIds.size + ' 人';
+      dial.disabled = selectedIds.size === 0;
+    };
+    update();
+    buttons.append(cancel, dial);
+    footer.append(count, buttons);
+    heading.append(title, smallButton('close', '关闭成员选择', closePicker));
+    searchRow.hidden = notice.hidden = surface.hidden = true;
+    picker.hidden = false;
+    picker.replaceChildren(heading,field.box,info,memberList,footer);
+    picker.onkeydown = e => { if (e.key === 'Escape') closePicker(); };
+    field.input.focus();
+    try {
+      const page = await ctx.invoke('groupMembers', [state.binding, peer.id]);
+      if (!valid()) return;
+      const entries = page.items.map(person => {
+        const row = element('label', 'wca-chat');
+        const box = document.createElement('input');
+        box.type = 'checkbox';
+        box.onchange = () => {
+          if (!valid()) return;
+          if (box.checked && selectedIds.size >= 100) {
+            box.checked = false;
+            info.textContent = '一次最多邀请 100 位成员。';
+            return;
+          }
+          if (box.checked) selectedIds.add(person.id);
+          else selectedIds.delete(person.id);
+          update();
+        };
+        const names = element('span','wca-names');
+        names.append(element('strong','',person.name), element('small','',
+          [person.nickname, person.id].filter(Boolean).join(' · ')));
+        row.append(box,badge(person.name),names);
+        return { row, key: names.textContent.toLowerCase() };
+      });
+      const filterMembers = () => {
+        const q = field.input.value.trim().toLowerCase();
+        let found = 0;
+        for (const entry of entries) {
+          entry.row.hidden = !entry.key.includes(q);
+          if (!entry.row.hidden) found++;
+        }
+        info.textContent = !entries.length ? '本机还没有可邀请的群成员，请等待微信同步。' :
+          !found ? '未找到匹配的成员。' : page.partial ? '本机成员名单可能不完整。' : '';
+        memberList.scrollTop = 0;
+      };
+      memberList.replaceChildren(...entries.map(entry => entry.row));
+      field.input.oninput = filterMembers;
+      filterMembers();
+    } catch (error) {
+      if (valid()) info.textContent = error.message || '读取群成员失败，请关闭后重试。';
+    }
+  }
+
   function paintHeader() {
     const p=selectedPeer();
     if(!p) {identity.replaceChildren();actions.replaceChildren();notice.hidden=true;return;}
@@ -340,32 +439,42 @@ function conversationPanel(ctx, shell, run) {
     const peer=status.peers?.find(person=>person.id===p.id);
     const dialing=!!(status.active || status.incoming);
     const group=p.kind==='group';
-    const subtitle=group?'群聊':!status.send?'好友 · 仅接收':!status.speech?'好友 · 请先配置语音识别':
-      (!peer?.voice && !peer?.video)?'好友 · 未开启通话':'好友';
+    const note=!status.send?'仅接收':!status.speech?'请先配置语音识别':
+      (!peer?.voice && !peer?.video)?'未开启通话':group && status.conferenceCreate===false?'仅可加入群通话':'';
+    const subtitle=fmtType(p)+(note?' · '+note:'');
     info.append(name,element('span','wca-detail',subtitle));
     identity.replaceChildren(badge(p.name,group),info);
     actions.replaceChildren();
     const toggle=smallButton('search','搜索聊天记录',()=>{
+      closePicker();
       if(!searchRow.hidden){stopSearch();return;}
       searchRow.hidden=false;toggle.setAttribute('aria-expanded','true');find.input.focus();
     });
     toggle.setAttribute('aria-expanded',String(!searchRow.hidden));
     actions.append(toggle);
-    if(!group)for(const type of ['voice','video']){
+    for(const type of ['voice','video']){
       const label=type==='voice'?'语音通话':'视频通话';
       const b=smallButton(type==='voice'?'phone':'video',label,()=>{
-        if (selected===p.id && !watching && !b.disabled) void run('dial',[p.id,type,status.binding]);
+        if (selected!==p.id || watching || b.disabled) return;
+        if (group) void chooseMembers(p,type,label);
+        else void run('dial',[p.id,type,status.binding]);
       },true);
+      const available=group ? status.conferenceCreate && status.conferenceAudio &&
+        (type==='voice' || status.conferenceVideo) : status[type]!==false;
       const why=dialing?'当前已有通话或邀请':!status.send?'请先允许自动回复':!status.speech?'请先配置语音识别':
-        !peer?.[type]?'该好友未开启'+label:status[type]===false?'微信组件暂不支持'+label:'';
+        !peer?.[type]?'该聊天未开启'+label:!available?'微信组件暂不支持'+label:'';
       b.disabled=!!why;
       if(why)b.title=why;
+      else if(group)b.title='选择群成员发起'+label;
       else if(type==='video')b.title='视频通话 · 接通后默认显示桌宠';
       actions.append(b);
     }
+    if (picking && (dialing || !peer?.[picking.kind] || !status.send || !status.speech ||
+        !status.conferenceCreate || !status.conferenceAudio || picking.kind==='video' && !status.conferenceVideo)) closePicker();
     paintNotice();
   }
   function paintNotice() {
+    if (picking) { notice.hidden=true; return; }
     const review=pending().filter(item=>item.canLocate);
     notice.replaceChildren();
     notice.hidden=!review.length && !focusRef;
@@ -439,6 +548,7 @@ function conversationPanel(ctx, shell, run) {
       return;
     }
     clearTimeout(findTimer);
+    closePicker();
     selected=id;
     query=focusRef=find.input.value='';
     searchRow.hidden=true;
@@ -535,7 +645,7 @@ function conversationPanel(ctx, shell, run) {
       else if(now){
         const changed=prior?.lastId!==now.lastId || prior?.preview!==now.preview || prior?.time!==now.time;
         if(force){paintHeader();void load('replace');}
-        else if(query || focusRef || !nearBottom() || paging || !searchRow.hidden) {
+        else if(picking || query || focusRef || !nearBottom() || paging || !searchRow.hidden) {
           if(changed){pendingChange=true;deferred=true;showJump();}
         } else if(changed || !rows.length)void load('update');
       }
@@ -548,6 +658,7 @@ function conversationPanel(ctx, shell, run) {
     }
   }
   function reset() {
+    closePicker();
     seq++;listSeq++;
     selected=query=focusRef=find.input.value=filter.input.value='';
     items=[];rows=[];next=null;paging=false;
@@ -588,8 +699,8 @@ function conversationPanel(ctx, shell, run) {
       }else {
         if (newEvents || (!refresh.disabled && Date.now()-lastCheck>45000))void loadList();
         if(noticesChanged)paintList();
-        const controlsChanged=noticesChanged || JSON.stringify([prev.peers,prev.speech,prev.voice,prev.video,!!prev.active,!!prev.incoming])!==
-          JSON.stringify([s.peers,s.speech,s.voice,s.video,!!s.active,!!s.incoming]);
+        const controlsChanged=noticesChanged || JSON.stringify([prev.peers,prev.speech,prev.voice,prev.video,prev.conferenceCreate,prev.conferenceAudio,prev.conferenceVideo,!!prev.active,!!prev.incoming])!==
+          JSON.stringify([s.peers,s.speech,s.voice,s.video,s.conferenceCreate,s.conferenceAudio,s.conferenceVideo,!!s.active,!!s.incoming]);
         if(controlsChanged)paintHeader();
       }
     },

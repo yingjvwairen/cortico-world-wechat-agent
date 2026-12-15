@@ -49,7 +49,7 @@ export interface Message {
   media?: unknown[];
   serverId: string | null;
   recall?: object;
-  mentions?: { state: string; self?: boolean; all?: boolean };
+  mentions?: { state: string; self?: boolean; all?: boolean; userIds?: string[] };
   summary?: { kind?: string; displayText?: string; title?: string; fromId?: string; targetsSelf?: boolean;
     scene?: string; status?: string; greeting?: string; recipientId?: string; amountText?: string; memo?: string };
   quote?: { embeddedText?: string; senderName?: string };

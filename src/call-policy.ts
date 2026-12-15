@@ -63,7 +63,7 @@ function code() {
   return randomInt(10000000, 100000000).toString();
 }
 
-function shortId(id: string) {
+export function shortId(id: string) {
   return createHash('sha256').update(id).digest('hex').slice(0, 12);
 }
 

@@ -128,6 +128,12 @@ export async function fixture(t: TestContext, online = true) {
       res.on('close', () => streams.delete(res));
       return;
     }
+    if (path === 'groups/room@chatroom/members') {
+      return url.searchParams.get('cursor') === 'more/+?'
+        ? json({ items: [{ id:'fish2', username:'fish2', nickname:'墨鱼' }], nextCursor: null })
+        : json({ items: [{ id:'owner', username:'owner', nickname:'自己' },
+            { id:'member', username:'member', roomDisplayName:'墨鱼', nickname:'小墨' }, {id:'gone'}], nextCursor:'more/+?' });
+    }
     if (path.startsWith('groups/')) return json({ member: { roomDisplayName: '墨鱼' } });
     if (path === 'calls/current') return json({ capabilities: { directAudio: true, directVideo: true } });
     if (path === 'custom-stickers') return json({ items: [{ id: 'saved', caption: '高兴' }] });
@@ -297,6 +303,6 @@ export async function fixture(t: TestContext, online = true) {
     await reply(args.ref, '已核对。' + result.处理结果);
   };
   const ref = (n = 0) => JSON.parse(received[n].text).回复编号 as string;
-  return { dir, account, accounts, auth, world, host, native, sent, after, received, streams, invoke, phase, grant, attachments, uploads, blobs, threads,
+  return { dir, account, accounts, auth, api, world, host, native, sent, after, received, streams, invoke, phase, grant, attachments, uploads, blobs, threads,
     incoming, push, messages, pages, receipts, ref, reply, tool, packets, manageAndReply };
 }

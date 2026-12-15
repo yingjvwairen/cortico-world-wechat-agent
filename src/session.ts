@@ -1,14 +1,15 @@
+import { GroupMembers, memberIds } from './group-members.ts';
 import { Timeline } from './timeline.ts';
 import { AccessNotes, type StoredPolicy } from './access-notes.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import type { BlobInput } from 'cortico/core/types.ts';
+import type { BlobInput, EventEnvelope } from 'cortico/core/types.ts';
 import { Media, labels, mediaKind, normalizeReceipt, type ChatHost, type MediaJob, type MediaRequest } from './media.ts';
 import type { Speech } from './av.ts';
 import { Calls } from './calls.ts';
-import { CallPolicy, migratePolicy, retainPolicy, type PolicyState } from './call-policy.ts';
+import { CallPolicy, migratePolicy, retainPolicy, shortId, type PolicyState } from './call-policy.ts';
 import { linkFields, ThreadHistory } from './history.ts';
 import { ComputerRequests } from './computer-requests.ts';
 import { packetInfo, packetResult, packetUnknown } from './red-packets.ts';
@@ -95,6 +96,9 @@ export class ChatSession {
   private readonly controller = new AbortController();
   private readonly learned = new Map<string, Thread>();
   private readonly sending = new Set<string>();
+  private readonly turnMessages = new Set<string>();
+  private wechatTurn = false;
+  private dialed = false;
   private readonly media: Media;
   private readonly historyReader: ThreadHistory;
   readonly calls: Calls;
@@ -111,6 +115,7 @@ export class ChatSession {
   expired = false;
   private lastReceipt?: { ref: string; text: string };
   private readonly timeline: Timeline;
+  private readonly members: GroupMembers;
   private checking?: Promise<{ time:number; total:number; accepted:number; ended:number; problems:number; review:number }>;
 
   constructor(
@@ -171,6 +176,7 @@ export class ChatSession {
         return peer && this.notes.rule(peer);
       });
     this.computer = new ComputerRequests(this.policy, host.store);
+    this.members = new GroupMembers(api, account.id, account.ownUsername);
     this.calls = new Calls(api, account.id, () => this.policy.peers(), host, speech, petPort,
       (peer, sender) => this.policy.identify(peer, sender), async (peer, sender, text, started) => {
         if (this.changing || this.signal.aborted || !this.state.send) return false;
@@ -181,7 +187,7 @@ export class ChatSession {
         if (!result) return false;
         await this.notifyDecision(sender, result, randomUUID());
         return true;
-      }, this.computer, (peer, sender) => this.noteRefs(peer.id,sender));
+      }, this.computer, (peer, sender) => this.noteRefs(peer.id,sender), this.members);
   }
 
   private noteRefs(peerId:string, sender?:string) {
@@ -260,7 +266,22 @@ export class ChatSession {
 
   private sourceForReceipt(ref:string) { return this.state.sources.find(r=>r.ref===ref); }
 
+  settle(events: readonly EventEnvelope[], outcome: 'delivered' | 'discarded') {
+    this.computer.settle(events, outcome);
+    if (outcome !== 'delivered') return;
+    for (const e of events) {
+      if (e.source !== 'wechatagent' || e.origin !== 'external') continue;
+      this.wechatTurn = true;
+      const meta = e.meta as { threadId?: string; messageId?: string } | undefined;
+      if (e.type === 'wechatagent.message' && meta?.threadId && meta.messageId) {
+        this.turnMessages.add(hash([this.state.binding, meta.threadId, meta.messageId]).slice(0, 24));
+      }
+    }
+  }
+
   endTurn() {
+    this.turnMessages.clear();
+    this.wechatTurn = this.dialed = false;
     this.computer.endTurn();
     this.historyReader.endTurn();
     this.social.endTurn();
@@ -765,6 +786,7 @@ export class ChatSession {
       ...(computer && identity && { 可申请名单变更: true }),
       ...(kind && { 附件类型: labels[kind], 附件状态: blobs?.length ? '已附原件' : '原件暂不可用，可调用读取附件工具' }),
       ...(msg.summary?.targetsSelf && { 拍了拍你: true }),
+      ...(msg.mentions?.userIds?.length && { 提及成员标识: msg.mentions.userIds }),
       ...(msg.mentions?.self && { 提及你: true }), ...(msg.mentions?.all && { 提及所有人: true }),
       ...(msg.quote?.embeddedText && { 引用: msg.quote.embeddedText.slice(0, 1000) }),
     };
@@ -862,6 +884,79 @@ export class ChatSession {
     }
   }
 
+  private async resolveContact(ref: unknown, chat: unknown, signal: AbortSignal) {
+    if (ref !== undefined && typeof ref !== 'string') throw new Error('请使用当前消息的回复编号。');
+    const source = typeof ref === 'string' ? this.source(ref) : undefined;
+    const target = chat === undefined && source ? this.state.grants.find(p => p.id === source.threadId)! : this.target(chat);
+    const check = () => {
+      signal.throwIfAborted();
+      this.signal.throwIfAborted();
+      if (this.changing || !this.state.send || !this.state.grants.includes(target)) throw new Error('聊天授权已变化。');
+      if (source ? !this.turnMessages.has(source.ref) || this.source(source.ref) !== source || !source.replyAllowed
+        || source.privateRecipient || Date.now() - source.createdAt > 30 * 60000 : this.wechatTurn) {
+        throw new Error('微信委托须使用当前发言的回复编号，不能使用历史消息或邀请编号。');
+      }
+    };
+    check();
+    const checkAdmin = source && target.id !== source.threadId
+      ? await this.computer.adminRequest(source.ref, signal) : undefined;
+    const validate = () => { check(); checkAdmin?.(); };
+    validate();
+    return { target, validate };
+  }
+
+  async dial(args: Record<string, unknown>, signal: AbortSignal) {
+    const { ref, chat, kind, invitees } = args;
+    if (kind !== 'voice' && kind !== 'video') throw new Error('请指定语音或视频通话。');
+    const { target, validate } = await this.resolveContact(ref, chat, signal);
+    const check = () => {
+      validate();
+      if (this.dialed) throw new Error('本轮已发起过通话，请勿重复拨号。');
+    };
+    check();
+    const callRef = await this.calls.dial(target.id, kind, invitees, () => {
+      check();
+      this.dialed = true;
+    });
+    return JSON.stringify({ 通话编号: callRef, 状态: '已发起呼叫，等待接听。收到已接通事件后再说话。' });
+  }
+
+  async groupMembers(binding: unknown, thread: unknown, signal = this.signal) {
+    const grant = this.state.grants.find(g => g.id === thread && g.kind === 'group');
+    const check = () => {
+      signal.throwIfAborted();
+      this.signal.throwIfAborted();
+      if (this.changing || binding !== this.state.binding || !this.state.send || !grant || !this.state.grants.includes(grant)) {
+        throw new Error('请选择当前账号中已接入且允许回复的群聊。');
+      }
+    };
+    check();
+    const result = await this.members.list(grant!.id, signal);
+    check();
+    return result;
+  }
+
+  private target(chat: unknown) {
+    if (typeof chat !== 'string' || !chat.trim()) throw new Error('请提供已接入的聊天编号。');
+    const peers = this.state.grants.filter(p => shortId(p.id) === chat || p.name === chat);
+    if (peers.length !== 1) throw new Error('无法唯一确定聊天，请用 wechatagent_call_settings 查询聊天编号。');
+    return peers[0];
+  }
+
+  async findMembers(args: Record<string, unknown>, signal: AbortSignal) {
+    const { ref, chat, search = '', offset = 0 } = args;
+    if (typeof search !== 'string' || search.length > 128 || typeof offset !== 'number' || !Number.isSafeInteger(offset) || offset < 0) {
+      throw new Error('请检查搜索词和分页位置。');
+    }
+    const { target, validate } = await this.resolveContact(ref, chat, signal);
+    const page = await this.groupMembers(this.state.binding, target.id, signal);
+    validate();
+    const q = search.trim().toLowerCase();
+    const hits = page.items.filter(m => [m.name, m.nickname, m.id].some(n => n?.toLowerCase().includes(q)));
+    return JSON.stringify({ members: hits.slice(offset, offset + 30), partial: page.partial,
+      nextOffset: offset + 30 < hits.length ? offset + 30 : null });
+  }
+
   async stickers(ref: string, signal: AbortSignal) {
     const source = this.source(ref);
     if (!this.state.send || !source.replyAllowed) throw new Error('微信回复已关闭。');
@@ -870,12 +965,18 @@ export class ChatSession {
     return JSON.stringify(list.slice(0, 80));
   }
 
-  async reply(ref: string, text: string, quote: boolean, signal: AbortSignal, media?: MediaRequest) {
+  async reply(ref: string, text: string, quote: boolean, signal: AbortSignal, media?: MediaRequest, mentions?: unknown) {
     if (!this.state.send) throw new Error('微信回复已关闭。');
     if (!media && (!text.trim() || Buffer.byteLength(text) > 16384)) throw new Error('请提供非空且不超过 16 KiB 的回复。');
     if (this.sending.has(ref)) throw new Error('本条回复正在提交，请勿重复调用。');
     const source = this.source(ref);
-    const digest = media ? hash([media.kind, media.text, media.handle, media.name, media.stickerId]) : hash([text, quote]);
+    const recipients = mentions === undefined ? undefined : memberIds(mentions, 128);
+    if (recipients && (media || source.privateRecipient || !this.state.grants.some(g => g.id === source.threadId && g.kind === 'group'))) {
+      throw new Error('只有发到原群的文字回复才能 @ 群成员。');
+    }
+    // Preserve the pre-0.4.5 digest for replies without mentions.
+    const digest = media ? hash([media.kind, media.text, media.handle, media.name, media.stickerId]) :
+      recipients ? hash([text, quote, recipients]) : hash([text, quote]);
     const key = 'coo-' + ref;
     this.sending.add(ref);
     try {
@@ -897,6 +998,7 @@ export class ChatSession {
         }
       }
       const prepared = media ? await this.media.prepare(media, handles, signal) : undefined;
+      if (recipients) await this.members.verify(source.threadId, recipients, signal);
       const message = await this.readMessage(source.messageId, source.threadId, signal);
       if (message.recall || message.direction !== 'incoming' || message.serverId !== source.serverId) {
         throw new Error('微信原消息已失效。');
@@ -914,7 +1016,7 @@ export class ChatSession {
         throw new Error('管理员原发言或私聊已失效，未向其他聊天发送。');
       }
       const body = prepared ? { threadId, ...prepared } : {
-        threadId, text, ...(quote && { quote: { messageId: source.messageId, serverId: source.serverId } }),
+        threadId, text, ...(recipients && { mentions: { userIds: recipients } }), ...(quote && { quote: { messageId: source.messageId, serverId: source.serverId } }),
       };
       // Persist before dispatch. A lost HTTP response only permits a lookup with this same key.
       source.attempt = { digest, state: 'submitting', at:Date.now() };

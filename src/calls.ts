@@ -6,6 +6,7 @@ import { NativeCallsClient, type NativeCallMediaClient } from './vendor/native-c
 import { NativeClient, segment, senderKey } from './native.ts';
 import type { ChatHost } from './media.ts';
 import type { Speech } from './av.ts';
+import { memberIds, type GroupMembers } from './group-members.ts';
 import { CallAudio } from './call-audio.ts';
 import { purposeScope, type ComputerRequests, type ShareRequest } from './computer-requests.ts';
 import { cameras, RemoteVideo, VideoStage } from './video.ts';
@@ -128,7 +129,8 @@ export class Calls {
     private readonly identify?: (peer: Peer, sender: string) => Manager | undefined,
     private readonly handleSpeech?: (peer: Peer, sender: string, text: string, started: number) => Promise<boolean>,
     private readonly computer?: ComputerRequests,
-    private readonly noteRefs?: (peer:Peer, sender?:string)=>object) {
+    private readonly noteRefs?: (peer:Peer, sender?:string)=>object,
+    private readonly members?: GroupMembers) {
     this.route = '/accounts/' + segment(account) + '/calls/current';
   }
 
@@ -210,6 +212,7 @@ export class Calls {
     return {
       peers, error: a?.error || this.error, speech: this.speech.available,
       voice: this.features?.directAudio, video: this.features?.directVideo,
+      conferenceCreate: this.features?.conferenceCreate, conferenceAudio: this.features?.conferenceAudio,
       conferenceVideo: this.features?.conferenceVideo, invitations, incoming: invitations[0] ?? null,
       active: a ? { ref: a.ref, name: a.peer.name, kind: a.kind, phase: a.phase, mute: a.mute,
         canShare: !this.computer?.managed || !!this.audience(a),
@@ -223,7 +226,7 @@ export class Calls {
       if (!this.features) await this.poll();
     } else if (method === 'dial') {
       if (args[1] !== 'voice' && args[1] !== 'video') throw new Error('请选择语音或视频。');
-      await this.begin(String(args[0]), args[1]);
+      await this.dial(String(args[0]), args[1], args[3]);
     } else if (method === 'answer' || method === 'reject') {
       const offer = this.invitation(args[0]);
       if (!offer.kind && method === 'reject') offer.ignored = true;
@@ -283,12 +286,22 @@ export class Calls {
     return item;
   }
 
-  private async begin(peerId: string, kind: CallType, offer?: Invitation, reject = false) {
+  async dial(peerId: string, kind: CallType, invitees?: unknown, beforeDial?: () => void) {
     const peer = this.peers().find(p => p.id === peerId);
-    if (!peer || this.active || this.stopped) throw new Error('请先选择已允许回复的好友，或结束当前通话。');
+    if (!peer) throw new Error('请选择已接入且允许回复的好友或群聊。');
+    if (kind !== 'voice' && kind !== 'video') throw new Error('请选择语音或视频。');
+    if (peer.kind !== 'group' && invitees !== undefined) throw new Error('私聊通话不能再指定群成员。');
+    const targets = peer.kind === 'group' ? memberIds(invitees, 100) : undefined;
+    return this.begin(peerId, kind, undefined, false, targets, beforeDial);
+  }
+
+  private async begin(peerId: string, kind: CallType, offer?: Invitation, reject = false,
+    invitees?: string[], beforeDial?: () => void) {
+    const peer = this.peers().find(p => p.id === peerId);
+    if (!peer || this.active || this.stopped) throw new Error('请先选择已允许回复的聊天，或结束当前通话。');
     if (!peer[kind]) throw new Error('这个聊天的' + (kind === 'video' ? '视频' : '语音') + '通话已关闭。');
     const group = peer.kind === 'group';
-    if (group && !offer) throw new Error('需要本群当前有效的邀请才能加入群通话。');
+    if (group && !offer && (!invitees || !this.members)) throw new Error('请选择本群受邀成员。');
     const offerId = group ? undefined : offer?.id;
     const control = this.api.calls(this.account);
     const a: Active = {
@@ -299,11 +312,15 @@ export class Calls {
     try {
       const hello = await control.connect();
       this.requireActive(a.ref);
-      const capable = group ? hello.capabilities.conferenceJoin && hello.capabilities.conferenceAudio &&
-        (kind === 'voice' || hello.capabilities.conferenceVideo) : supported(hello, kind);
+      if (!offer && (hello.availability?.busy || hello.currentCall || hello.currentOffer || hello.currentPendingOffer)) {
+        throw new Error('微信已有通话或来电，请先处理。');
+      }
+      const caps = hello.capabilities;
+      const capable = group ? (offer ? caps.conferenceJoin : caps.conferenceCreate) && caps.conferenceAudio &&
+        (kind === 'voice' || caps.conferenceVideo) : supported(hello, kind);
       if (!capable) throw new Error('微信当前没有提供所选通话能力。');
       const party = group && offer ? hello.conferenceInvitations.find(i => matchesConference(i, offer)) : undefined;
-      if (group && !party) throw new Error('群通话邀请已更换或过期。');
+      if (group && offer && !party) throw new Error('群通话邀请已更换或过期。');
       const candidate = hello.currentOffer ?? hello.currentPendingOffer;
       if (offerId && !matches(candidate, offerId, peerId)) throw new Error('来电已更换或过期。');
       if (!reject) await this.speech.load();
@@ -336,7 +353,12 @@ export class Calls {
         const answer = await control.answer(fresh(), offerId, offer.revision, { cameraEnabled: kind === 'video' });
         a.id = answer.callId ?? undefined;
       } else {
-        const dial = await control.dial(fresh(), peerId, { callType: kind, cameraEnabled: kind === 'video' });
+        if (invitees) await this.members!.verify(peerId, invitees, a.abort.signal);
+        this.requireActive(a.ref);
+        beforeDial?.();
+        const options = { callType: kind, cameraEnabled: kind === 'video' };
+        const dial = invitees ? await control.startConference(fresh(), peerId, invitees, options)
+          : await control.dial(fresh(), peerId, options);
         a.id = dial.callId ?? undefined;
       }
       if (!a.id) throw new Error('微信未返回通话编号。');
@@ -344,6 +366,7 @@ export class Calls {
       this.requireActive(a.ref);
       a.phase = 'connecting';
       void this.events(a).catch(() => this.broken(a));
+      return a.ref;
     } catch (error) {
       this.close(a);
       this.error = error instanceof Error && /^[\u4e00-\u9fff]/.test(error.message)

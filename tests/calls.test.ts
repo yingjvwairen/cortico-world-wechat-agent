@@ -6,6 +6,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import type { AddressInfo } from 'node:net';
 import { deflateSync } from 'node:zlib';
 import { WebSocketServer, type WebSocket } from 'ws';
+import { GroupMembers } from '../src/group-members.ts';
 import { Calls } from '../src/calls.ts';
 import { NativeClient } from '../src/native.ts';
 import { LocalSpeech } from '../src/av.ts';
@@ -29,17 +30,23 @@ const video = { media: 'video', generation: 1, active: true, format: {
 
 async function setup(t: TestContext, incoming: boolean, group = false, enabled = true) {
   const commands: string[] = [];
+  const outgoing: Array<{ target:unknown; callType:string; cameraEnabled:boolean }> = [];
   const events: string[] = [];
   const packets: Buffer[] = [];
   const offer = { callId: 'call-1', kind: 'direct', callType: 'voice', revision: 1, callerId: 'alice' };
   const snapshot = {
-    capabilities: { directAudio: true, directVideo: true, conferenceJoin: true, conferenceAudio: true, conferenceVideo: true },
+    capabilities: { directAudio: true, directVideo: true, conferenceCreate: true, conferenceJoin: true, conferenceAudio: true, conferenceVideo: true },
     conferenceInvitations: group ? [{ invitationId: 'invite-a', groupId: 'room@chatroom', revision: 3, callerId: 'alice' }] : [],
     availability: { busy: false, ownedByThisClient: false },
     audioFormat: format, currentCall: null, currentOffer: incoming && !group ? offer : null,
     videoCapabilities: { sendCodecs: ['h264'], receiveCodecs: ['h264'] },
   };
-  const server = createServer((_req, res) => res.end(JSON.stringify(snapshot)));
+  const server = createServer((req, res) => {
+    if (req.url?.includes('/members?')) {
+      return res.end(JSON.stringify({items:['alice','member','owner'].map(username => ({username}))}));
+    }
+    res.end(JSON.stringify(snapshot));
+  });
   const ws = new WebSocketServer({ server });
   let upstream: WebSocket | undefined;
   let control: WebSocket | undefined;
@@ -57,6 +64,7 @@ async function setup(t: TestContext, incoming: boolean, group = false, enabled =
       if (binary) { packets.push(Buffer.from(data as Buffer)); return; }
       const command = JSON.parse(data.toString());
       commands.push(command.type);
+      if (command.type === 'call.dial') outgoing.push(command);
       if (command.type === 'call.hello') {
         control = socket;
         return send({ ...snapshot, type: 'hello', protocolVersion: 4, clientId: 'client' });
@@ -80,7 +88,7 @@ async function setup(t: TestContext, incoming: boolean, group = false, enabled =
         ownerToken: establish ? 'fixture' : null, callId: establish ? 'call-1' : null });
       if (establish) send({ type: 'call.state', call: { callId: 'call-1', kind: group ? 'conference' : 'direct', revision: 2,
         ...(group && { groupId: 'room@chatroom' }),
-        direction: incoming ? 'incoming' : 'outgoing', callType: incoming ? 'voice' : 'video',
+        direction: command.type === 'call.dial' ? 'outgoing' : 'incoming', callType: incoming ? 'voice' : 'video',
         state: 'connected', ownedByThisClient: true } });
     });
   });
@@ -111,7 +119,7 @@ async function setup(t: TestContext, incoming: boolean, group = false, enabled =
     const result = policy.fromChat(peer, sender, text, new Date(started).toISOString(), true);
     if (result) notices.push(result);
     return !!result;
-  }, computer);
+  }, computer, undefined, new GroupMembers(new NativeClient(port, 'fixture'), 'fixture', 'owner'));
   t.after(async () => {
     await manager.stop();
     for (const socket of ws.clients) socket.terminate();
@@ -119,7 +127,7 @@ async function setup(t: TestContext, incoming: boolean, group = false, enabled =
     server.closeAllConnections();
     await new Promise<void>(resolve => server.close(() => resolve()));
   });
-  return { manager, packets, events, commands, snapshot, speech, notices, policy, computer, send: (data: Buffer) => upstream!.send(data),
+  return { manager, packets, events, outgoing, commands, snapshot, speech, notices, policy, computer, send: (data: Buffer) => upstream!.send(data),
     member: (revision: number, contactId: string, membership: string, participantId = 'p1') =>
       control!.send(JSON.stringify({ type: 'participant.updated', callId: 'call-1', revision,
         participant: { contactId, participantId, membership } })),
@@ -339,4 +347,39 @@ test('视频拨出、桌宠画面编码、模型取景、接收远端视频、�
   assert.equal(f.manager.snapshot().active, null);
   assert.equal(f.manager.videoRefFor('alice', Date.now()), undefined);
   assert.ok(f.commands.includes('call.hangup'));
+});
+
+for (const type of ['voice', 'video'] as const) {
+  test('主动发起群' + type + '通过指定成员创建会议，无需来电邀请', async t => {
+    const f = await setup(t, type === 'voice', true);
+    f.snapshot.conferenceInvitations = [];
+    f.snapshot.capabilities.conferenceJoin = false;
+    await f.manager.poll();
+    await assert.rejects(f.manager.dial('room@chatroom', type, []));
+    await assert.rejects(f.manager.dial('room@chatroom', type, ['owner']));
+    await assert.rejects(f.manager.dial('room@chatroom', type, ['left']));
+    assert.equal(f.outgoing.length, 0);
+    await f.manager.invoke('dial', ['room@chatroom', type, 'binding', ['alice','member']]);
+    await until(() => f.manager.snapshot().active?.phase === 'connected');
+    assert.equal(f.outgoing.length, 1);
+    assert.deepEqual(f.outgoing[0].target, { kind:'conference', groupId:'room@chatroom', invitees:['alice','member'] });
+    assert.equal(f.outgoing[0].callType, type);
+    assert.equal(f.outgoing[0].cameraEnabled, type === 'video');
+    assert.ok(!f.commands.includes('call.join'));
+    await assert.rejects(f.manager.dial('room@chatroom', type, ['member']));
+    await f.manager.end();
+    assert.equal(f.manager.snapshot().active, null);
+    assert.ok(f.commands.includes('call.hangup'));
+  });
+}
+
+test('可加入群通话不代表可以创建，关闭对应类型或准备时撤权均不发起', async t => {
+  const f = await setup(t, false, true);
+  f.snapshot.conferenceInvitations = [];
+  f.snapshot.capabilities.conferenceCreate = false;
+  await assert.rejects(f.manager.dial('room@chatroom', 'video', ['alice']), /通话能力/);
+  f.snapshot.capabilities.conferenceCreate = true;
+  await assert.rejects(f.manager.dial('room@chatroom', 'voice', ['alice']), /已关闭/);
+  await assert.rejects(f.manager.dial('room@chatroom', 'video', ['alice'], () => { throw new Error('授权已撤销'); }), /撤销/);
+  assert.equal(f.outgoing.length, 0);
 });

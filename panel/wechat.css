@@ -410,3 +410,21 @@
   .wca-conversation, .wca-world .wca-icon-btn, .wca-world .wca-auto input[type=checkbox], .wca-auto input::after { transition: none; }
   .wca-world .wca-icon-btn.is-busy svg { animation: none; }
 }
+
+/* Keep the invitee selection in the chosen conversation. */
+.wca-invite {
+  min-height: 0;
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  padding: 12px 16px;
+  gap: 10px;
+}
+.wca-invite > .wca-row { flex-shrink: 0; }
+.wca-member-list { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; scrollbar-width: thin; }
+.wca-invite > .wca-row:last-child { padding-top: 12px; border-top: 1px solid var(--wa-border); }
+.wca-invite .wca-buttons { margin-left: auto; }
+@container (max-width: 420px) {
+  .wca-invite { padding-inline: 12px; }
+  .wca-invite .wca-buttons .wca-btn { font-size: 13px; padding: 7px 11px; }
+}
